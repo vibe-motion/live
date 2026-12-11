@@ -7,15 +7,21 @@ Per layer (plan order = back to front):
   extend         : placed by SIFT feature matching against the source (inside the plates'
                    transparent holes when present); falls back to covering the holes. Grown if
                    needed so it covers every hole with a margin for parallax.
+  depth (opt.)   : if layers/raw/depth.* exists, smooths it, builds clean per-layer continuous
+                   depth maps (occluded regions filled via planar-trend inpainting, rims filled
+                   outward), writes layers/depth_preview.jpg, and auto-calibrates scene.json depths.
 
 Outputs:
   layers/<name>.png       cleaned RGBA at native resolution
-  layers.json             {"layers": [{name, kind, file, size, matrix (layer px -> design px), ...}]}
+  layers/depth.png        16-bit denoised depth map (when depth is present)
+  layers/depth_<name>.png 16-bit per-layer continuous depth map (when depth is present)
+  layers/depth_preview.jpg source | depth | edge overlay (visual QA)
+  layers.json             {"layers": [{name, kind, file, size, matrix, depth_map, depth_stats, ...}]}
   layers/composite.jpg    source | static recomposite (visual check)
   layers/sheet.jpg        every layer over a checkerboard
   scene.json              animation draft (only if missing; --reset-scene to overwrite)
 
-usage: align.py PROJECT_DIR [--no-refine] [--reset-scene]
+usage: align.py PROJECT_DIR [--no-refine] [--no-depth] [--reset-scene]
 """
 import argparse
 import json
@@ -145,10 +151,117 @@ def ensure_cover(M, size, bbox, margin):
     return T[:2], round(need, 4)
 
 
+# ------------------------------------------------------------------ depth maps
+def nearest_fill(arr: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Fill pixels where valid is False with the nearest valid pixel value."""
+    inv = (~valid).astype(np.uint8)
+    if not inv.any() or not valid.any():
+        return arr.copy()
+    _, labels = cv2.distanceTransformWithLabels(inv, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+    vy, vx = np.nonzero(valid)
+    idx = np.clip(labels - 1, 0, len(vy) - 1)
+    return arr[vy[idx], vx[idx]]
+
+
+def fill_occluded_depth(depth: np.ndarray, valid: np.ndarray, fill_region: np.ndarray) -> np.ndarray:
+    """Fill depth inside occluded regions using local 2D planar trend + Telea residual inpainting."""
+    H, W = depth.shape
+    if not fill_region.any() or valid.sum() < 64:
+        return nearest_fill(depth, valid)
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    # Fit a 2D plane on unoccluded pixels near the occluded area (preserves receding floor/wall slope)
+    near = cv2.dilate(fill_region.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (91, 91))) > 0
+    fit = valid & near
+    if fit.sum() < 200:
+        fit = valid
+    fy, fx = np.nonzero(fit)
+    step = max(1, len(fx) // 8000)
+    A = np.column_stack([fx[::step] / W, fy[::step] / H, np.ones(len(fx[::step]), dtype=np.float64)])
+    b = depth[fy[::step], fx[::step]].astype(np.float64)
+    coef, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
+    plane = (coef[0] * (xx / W) + coef[1] * (yy / H) + coef[2]).astype(np.float32)
+    res = depth - plane
+    rmin, rmax = float(res[valid].min()), float(res[valid].max())
+    span = max(rmax - rmin, 1e-4)
+    res_u8 = np.clip((res - rmin) / span * 255.0, 0, 255).astype(np.uint8)
+    hole = (~valid).astype(np.uint8)
+    inp_u8 = cv2.inpaint(res_u8, hole, 15, cv2.INPAINT_TELEA)
+    filled = plane + (inp_u8.astype(np.float32) / 255.0 * span + rmin)
+    smooth = cv2.GaussianBlur(filled, (0, 0), 9.0)
+    dist = cv2.distanceTransform(hole, cv2.DIST_L2, 5)
+    blend = np.clip(dist / 12.0, 0, 1)
+    out = np.where(valid, depth, filled * (1.0 - blend) + smooth * blend)
+    return np.clip(out, 0.0, 1.0)
+
+
+def process_depth(depth_path: Path, source: np.ndarray, ordered: list[dict], alphas: dict[str, np.ndarray],
+                  out_dir: Path) -> bool:
+    """Denoise NB3 depth map, extract clean per-layer continuous depth maps, write depth_preview.jpg."""
+    H, W = source.shape[:2]
+    raw = load_rgba(depth_path)
+    dep = cv2.resize(gray(raw), (W, H), interpolation=cv2.INTER_CUBIC)
+    dep = np.clip(cv2.bilateralFilter(dep.astype(np.float32), d=9, sigmaColor=0.045, sigmaSpace=7.0), 0.0, 1.0)
+    cv2.imwrite(str(out_dir / "depth.png"), np.round(dep * 65535.0).astype(np.uint16))
+
+    # Front-occluder mask per layer (dilated so bright foreground depth never bleeds into layers behind it)
+    front_occ = {}
+    occ = np.zeros((H, W), bool)
+    k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+    for e in reversed(ordered):
+        front_occ[e["name"]] = occ.copy()
+        if e["kind"] != "extend":
+            a = alphas[e["name"]]
+            occ |= cv2.dilate((a > 0.03).astype(np.uint8), k_dil) > 0
+
+    for e in ordered:
+        if e["kind"] == "extend":
+            continue
+        name = e["name"]
+        a = alphas[name]
+        core = cv2.erode((a > 0.90).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+        valid = core & (~front_occ[name])
+        if valid.sum() < 200:
+            valid = (a > 0.50) & (~front_occ[name])
+        if valid.sum() < 64:
+            valid = a > 0.15
+        if not valid.any():
+            continue
+        vals = dep[valid]
+        p10, p50, p90 = (float(x) for x in np.percentile(vals, [10, 50, 90]))
+        e["depth_stats"] = {"p10": round(p10, 4), "p50": round(p50, 4), "p90": round(p90, 4),
+                            "span": round(p90 - p10, 4)}
+        occ_here = (a > 0.10) & front_occ[name]
+        if occ_here.sum() > 200:
+            d_lay = fill_occluded_depth(dep, valid, occ_here)
+            d_lay = nearest_fill(d_lay, valid | occ_here)
+        else:
+            d_lay = nearest_fill(dep, valid)
+        d_lay = np.clip(cv2.GaussianBlur(d_lay.astype(np.float32), (0, 0), 2.5), 0.0, 1.0)
+        d_name = f"depth_{name}.png"
+        cv2.imwrite(str(out_dir / d_name), np.round(d_lay * 65535.0).astype(np.uint16))
+        e["depth_map"] = f"layers/{d_name}"
+
+    # Visual QA preview: source | depth map | edge alignment overlay (green=source, magenta=depth)
+    e_src = cv2.dilate(cv2.Canny((gray(source) * 255).astype(np.uint8), 60, 160), np.ones((2, 2), np.uint8))
+    e_dep = cv2.dilate(cv2.Canny((dep * 255).astype(np.uint8), 30, 90), np.ones((2, 2), np.uint8))
+    ov = np.clip(source[..., :3] * 0.35 + np.dstack([e_dep / 255.0, e_src / 255.0, e_dep / 255.0]) * 0.85, 0, 1)
+    prev = np.concatenate([source[..., :3], np.dstack([dep] * 3), ov], 1)
+    th = 480
+    tw = int(prev.shape[1] * th / prev.shape[0])
+    Image.fromarray((cv2.resize(prev, (tw, th), interpolation=cv2.INTER_AREA) * 255).astype(np.uint8)) \
+        .save(out_dir / "depth_preview.jpg", quality=90)
+    return True
+
+
 # ------------------------------------------------------------------ scene draft
-def scene_draft(entries, hole_layer):
+def scene_draft(entries, hole_layer, has_depth: bool = False):
     cut = [e for e in entries if e["kind"] == "cutout"]
     ext = [e for e in entries if e["kind"] == "extend"]
+    depth_scale = 1.4
+    measured = [e["depth_stats"]["p50"] * depth_scale for e in entries
+                if e.get("depth_stats") and e["depth_stats"]["p50"] > 0.04]
+    pivot = round(float(np.clip(np.median(measured), 0.35, 0.70)), 2) if (has_depth and measured) else 0.0
+
     layers = []
     ci = 0
     for e in entries:
@@ -157,6 +270,16 @@ def scene_draft(entries, hole_layer):
             k = ext.index(e)
             L["depth"] = round(-1.2 - 0.4 * (len(ext) - 1 - k), 2)
             L["effects"] = [{"type": "flicker", "amp": 0.04, "freq": 4}]
+        elif has_depth and e.get("depth_stats"):
+            st = e["depth_stats"]
+            L["depth"] = round(st["p50"] * depth_scale, 2)
+            if st["span"] >= 0.14:
+                L["depth_mode"] = "continuous"
+                L["depth_strength"] = 1.0
+            else:
+                L["depth_mode"] = "rigid"
+                if e["kind"] == "cutout":
+                    L["shadow"] = {"blur": 10, "opacity": 0.18, "offset": [-3, 3]}
         elif e["kind"] == "plate":
             L["depth"] = 0.1
         else:
@@ -169,15 +292,19 @@ def scene_draft(entries, hole_layer):
         fx += [{"type": "glow", "mask": hole_layer, "strength": 0.05, "blur": 60, "freq": 4},
                {"type": "sheen", "mask": hole_layer, "strength": 0.16}]
     fx += [{"type": "vignette", "amount": 0.18}, {"type": "grain", "amount": 0.012}]
-    return {"fps": 30, "duration": 2.0, "zoom": "auto",
-            "camera": {"x": 8, "y": 3.5, "dolly": 0.012, "rumble": 0.0},
-            "layers": layers, "fx": fx}
+    cam = {"x": 18, "y": 5.0, "dolly": 0.03, "pivot": pivot, "rumble": 0.0} if has_depth else \
+        {"x": 8, "y": 3.5, "dolly": 0.012, "rumble": 0.0}
+    scene = {"fps": 30, "duration": 2.0, "zoom": "auto", "camera": cam, "layers": layers, "fx": fx}
+    if has_depth:
+        scene["depth_scale"] = depth_scale
+    return scene
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("project")
     ap.add_argument("--no-refine", action="store_true")
+    ap.add_argument("--no-depth", action="store_true", help="ignore layers/raw/depth.* even if present")
     ap.add_argument("--reset-scene", action="store_true")
     a = ap.parse_args()
 
@@ -250,15 +377,15 @@ def main():
                               "size": [w, h], "matrix": np.round(M, 6).tolist(), "align": info}
 
     ordered = [entries[n] for n in order]
-    (proj / "layers.json").write_text(json.dumps({"design": [W, H], "holes_from": hole_layer, "layers": ordered},
-                                                 indent=2, ensure_ascii=False))
 
-    # static recomposite + per-layer sheet
+    # static recomposite + per-layer sheet + design-space alphas for depth extraction
     comp = np.zeros((H, W, 4), np.float32)
     tiles = []
+    alphas = {}
     for e in ordered:
         lay = load_rgba(proj / e["file"])
         d = warp_to_design(lay, e["matrix"], W, H)
+        alphas[e["name"]] = d[..., 3]
         comp = d + comp * (1 - d[..., 3:4])
         yy_, xx_ = np.indices((H, W))
         chk = (((yy_ // 16) + (xx_ // 16)) % 2)[..., None] * 0.15 + 0.8
@@ -271,15 +398,35 @@ def main():
     Image.fromarray((sheet * 255).astype(np.uint8)).save(out_dir / "sheet.jpg", quality=88)
     mad = float(np.abs(comp[..., :3] - source[..., :3]).mean())
 
+    depth_raw = None if a.no_depth else next(
+        (p for p in sorted(raw_dir.glob("depth.*")) if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")),
+        None,
+    )
+    has_depth = bool(depth_raw and process_depth(depth_raw, source, ordered, alphas, out_dir))
+    lj_data = {"design": [W, H], "holes_from": hole_layer, "layers": ordered}
+    if has_depth:
+        lj_data["depth_file"] = "layers/depth.png"
+    (proj / "layers.json").write_text(json.dumps(lj_data, indent=2, ensure_ascii=False))
+
     scene_path = proj / "scene.json"
     if a.reset_scene or not scene_path.exists():
-        scene_path.write_text(json.dumps(scene_draft(ordered, hole_layer), indent=2, ensure_ascii=False))
+        scene_path.write_text(json.dumps(scene_draft(ordered, hole_layer, has_depth=has_depth),
+                                         indent=2, ensure_ascii=False))
         print(f"wrote scene draft: {scene_path}")
+    prev_p50 = -1.0
     for e in ordered:
+        ds = e.get("depth_stats")
+        d_info = f" depth(p10..p90)={ds['p10']:.2f}..{ds['p50']:.2f}..{ds['p90']:.2f} (span={ds['span']:.2f})" if ds else ""
+        if ds and ds["p50"] + 0.05 < prev_p50:
+            d_info += "  !! back-to-front depth order check"
+        if ds:
+            prev_p50 = max(prev_p50, ds["p50"])
         print(f"{e['name']:12s} {e['kind']:7s} align={e['align'].get('result')}"
               + (f" grown={e['align'].get('grown')}" if e['kind'] == 'extend' else "")
-              + (f" tone={e.get('tone')}" if e.get('tone') else ""))
-    print(f"recomposite MAD vs source: {mad:.4f}  (check layers/composite.jpg and layers/sheet.jpg)")
+              + (f" tone={e.get('tone')}" if e.get('tone') else "")
+              + d_info)
+    print(f"recomposite MAD vs source: {mad:.4f}  (check layers/composite.jpg, layers/sheet.jpg"
+          + (", layers/depth_preview.jpg)" if has_depth else ")"))
 
 
 if __name__ == "__main__":

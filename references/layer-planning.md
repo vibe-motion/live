@@ -17,6 +17,7 @@
 ```json
 {
   "style": "<medium in words, reused for every layer>",
+  "depth": ["<optional explicit near-to-far list, or true (default) / false>"],
   "layers": [
     {"name": "view",  "kind": "extend", "subject": "...", "look": "a realistic photograph", "absent": "...", "ratio": "4:3"},
     {"name": "room",  "kind": "plate",  "remove": "...", "keep": "...", "holes": "glass area inside the window frame"},
@@ -26,6 +27,11 @@
   ]
 }
 ```
+- **Depth map (`depth` at top level of `plan.json`)**: enabled by default (`true`), generated in parallel with the layers at no extra wall-clock cost. Combine layers + depth for true 3D perspective on receding buildings, streets, floors, courtyards, and landscapes without single-image disocclusion tearing.
+  - Omit or `true`: auto-builds a near-to-far prompt from `layers` (front → back).
+  - `list[str]` (recommended for scenes with bright snow, clouds, water, or deep architecture): explicit near-to-far ordering from closest (`1`) to sky/horizon (`N`), so bright white snow/clouds never invert in front of darker foreground objects.
+  - `{"order": [...], "ignore": "bright white snow and marble"}` or raw `string`: full control.
+  - `false`: disable depth map generation (rigid flat layers only).
 | field | used by | meaning |
 |---|---|---|
 | `name` | all | file stem (letters, digits, `_`, `-`); also the key in scene.json |
@@ -52,9 +58,10 @@
 | Street scene | plate(buildings, holes=sky optional) · cutout(cars/bikes) · cutout(people) · cutout(foreground lamp post) |
 | Product shot | plate(backdrop) · cutout(product) · cutout(props) · cutout(foreground flowers/drops) |
 
-## After generation — QA (`layers/composite.jpg`, `layers/sheet.jpg`)
+## After generation — QA (`layers/composite.jpg`, `layers/sheet.jpg`, `layers/depth_preview.jpg`)
 - Recomposite should look like the source (MAD printed by align.py is typically 0.03–0.06 for sketches).
 - Plate: no leftover fragments of removed objects; hidden areas redrawn in style; holes really transparent.
 - Cutouts: complete silhouettes, opaque interiors, nothing extra (other objects, background patches).
 - Extend: content matches what was visible; `align` result `features` (else check placement in composite).
+- Depth (`layers/depth_preview.jpg`): edges align cleanly on the overlay, sky/infinity is pure black, and near→far brightness is monotonic (no bright snow/clouds reading brighter than nearer dark objects). If inverted, supply an explicit `"depth"` near→far list and re-run `gen_layers.py --only depth` → `align.py`.
 - Fix by editing the entry (more specific subject/exclude, or a raw `prompt`) → `gen_layers.py --only NAME` → `align.py`.

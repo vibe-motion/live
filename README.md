@@ -1,11 +1,11 @@
 # image-live-loop
 
-把一张图片用 **Nano Banana 3** 拆解为图层，设计成 **2 秒无缝循环的 2.5D 视差动画**，再转成 **iPhone 实况照片（Live Photo）**。
+把一张图片用 **Nano Banana 3** 拆解为图层并生成逐像素深度图，设计成 **2 秒无缝循环的连续 2.5D 视差动画**，再转成 **iPhone 实况照片（Live Photo）**。
 
-Turn a single image into layers with Nano Banana 3, animate them as a seamless 2-second 2.5D parallax loop, and export an iPhone Live Photo (`.pvt`). Packaged as a Claude Code skill.
+Turn a single image into semantic layers and a pixel-aligned depth map with Nano Banana 3, animate them as a seamless 2-second continuous 2.5D parallax loop, and export an iPhone Live Photo (`.pvt`). Packaged as a Claude Code skill.
 
 ```
-image ──prepare──▶ plan.json ──Nano Banana 3──▶ layers ──align──▶ scene.json ──render──▶ loop.mp4 ──▶ .pvt
+image ──prepare──▶ plan.json ──Nano Banana 3──▶ layers + depth ──align──▶ scene.json ──render──▶ loop.mp4 ──▶ .pvt
 ```
 
 ## 前置要求 / Requirements
@@ -32,8 +32,8 @@ git clone https://github.com/vibe-motion/live ~/.claude/skills/image-live-loop
 SK=~/.claude/skills/image-live-loop; PY=$SK/.runtime/venv/bin/python
 $PY $SK/scripts/prepare.py photo.jpg proj        # 1. 裁到 Nano Banana 3 支持的比例
 #  2. 编写 proj/plan.json（见 references/layer-planning.md）
-$PY $SK/scripts/gen_layers.py proj               # 3. Nano Banana 3 并行拆层（自动重试）
-$PY $SK/scripts/align.py proj                    # 4. 对齐、调色，生成 scene.json 草稿
+$PY $SK/scripts/gen_layers.py proj               # 3. Nano Banana 3 并行拆层 + 生成深度图（自动重试）
+$PY $SK/scripts/align.py proj                    # 4. 对齐、提取逐层深度场，生成 scene.json 草稿
 #  5. 编辑 proj/scene.json（见 references/motion-recipes.md）
 $PY $SK/scripts/render.py proj                   #    -> proj/out/loop.mp4
 $PY $SK/scripts/make_live.py proj                # 6. -> proj/out/proj.pvt

@@ -42,24 +42,27 @@ Preview prompts with `--dry-run`.
 
 ### 3. Generate with Nano Banana 3
 ```bash
-$PY $SK/scripts/gen_layers.py PROJECT            # parallel, retries 503/capacity and opaque "transparent" outputs
-$PY $SK/scripts/gen_layers.py PROJECT --only girl  # regenerate selected layers
+$PY $SK/scripts/gen_layers.py PROJECT            # parallel layers + NB3 depth map, auto-retries
+$PY $SK/scripts/gen_layers.py PROJECT --only girl,depth  # regenerate selected layers or depth map
 ```
-~40–60 s for all layers in parallel. Outputs `PROJECT/layers/raw/`.
+~40–60 s for all layers + depth map in parallel (add `--no-depth` or `"depth": false` in `plan.json` to skip depth). Outputs `PROJECT/layers/raw/`.
 
 ### 4. Align and check
 ```bash
 $PY $SK/scripts/align.py PROJECT
 ```
 Registers layers (scale + bounded ECC for plate/cutout; SIFT placement for extend, grown to cover holes),
-tone-matches, writes `layers.json`, a `scene.json` draft, `layers/composite.jpg` (source | recomposite) and
-`layers/sheet.jpg`. **Look at both images.** If a layer is wrong (missing parts, extra objects, opaque
-background, style drift), fix its plan entry and re-run step 3 with `--only`, then step 4.
+tone-matches, builds clean per-layer continuous depth maps from `layers/raw/depth.*` (occluded zones filled via
+planar-trend inpainting so foreground depth never bleeds into the background), auto-calibrates `scene.json` depths,
+and writes `layers/composite.jpg`, `layers/sheet.jpg`, and `layers/depth_preview.jpg`. **Look at all three images.**
+If a layer is wrong or the depth map has an albedo inversion (e.g., bright snow/clouds closer than dark rocks), fix
+`plan.json` (use a custom near→far `"depth"` list) and re-run step 3 with `--only`, then step 4.
 
 ### 5. Design the motion and render
-Edit `PROJECT/scene.json`: depths (parallax), splits for groups (e.g. luggage pieces), per-layer effects
-(bounce, rock, float, pulse, breathe, sway, flicker, spin), shadows, camera, fx (window glow, glass sheen,
-vignette, grain). Effect catalog and scene recipes: [references/motion-recipes.md](references/motion-recipes.md).
+Edit `PROJECT/scene.json`: `depth`, `depth_mode` (`"continuous"` for receding terrain/architecture/ground/sloped
+foregrounds vs `"rigid"` for flat cutouts), `depth_strength` (`0–1`), `camera.pivot`, splits for groups, per-layer
+effects (`bounce`, `rock`, `float`, `pulse`, `breathe`, `sway`, `flicker`, `spin`), shadows, and fx. Effect catalog
+and scene recipes: [references/motion-recipes.md](references/motion-recipes.md).
 ```bash
 $PY $SK/scripts/render.py PROJECT --frames 0,15,30,45   # quick preview -> out/contact.jpg
 $PY $SK/scripts/render.py PROJECT                       # all frames -> out/loop.mp4 + loop-seam score

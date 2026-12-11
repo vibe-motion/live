@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Step 2 — decompose the source into layers with Nano Banana 3 (parallel, with retries).
+"""Step 2 — decompose the source into layers (+ optional depth map) with Nano Banana 3 (parallel, with retries).
 
 Reads <project>/plan.json (back-to-front layer list, see references/layer-planning.md):
 
 {
   "style": "loose graphite pencil sketch with white chalk on warm gray toned paper",
+  "depth": true,
   "layers": [
     {"name": "scenery", "kind": "extend", "subject": "the outdoor view seen through the window: ...",
      "look": "a realistic daylight photograph", "absent": "the sketched train interior", "ratio": "4:3"},
@@ -15,9 +16,9 @@ Reads <project>/plan.json (back-to-front layer list, see references/layer-planni
   ]
 }
 
-Writes <project>/layers/raw/<name>.png|jpg and <project>/gen/ (agy run logs).
+Writes <project>/layers/raw/<name>.png|jpg (plus layers/raw/depth.jpg when enabled) and <project>/gen/.
 
-usage: gen_layers.py PROJECT_DIR [--only name1,name2] [--jobs 5] [--retries 3] [--dry-run]
+usage: gen_layers.py PROJECT_DIR [--only name1,name2,depth] [--no-depth] [--jobs 6] [--retries 3] [--dry-run]
 """
 import argparse
 import json
@@ -73,11 +74,53 @@ def build_prompt(layer: dict, style: str) -> tuple[str, bool]:
     raise ValueError(f"unknown layer kind {kind!r} (plate | cutout | extend, or give a raw 'prompt')")
 
 
+def build_depth_prompt(plan: dict) -> str | None:
+    """Return a pixel-aligned near-to-far grayscale inverse-depth prompt, or None if depth is disabled."""
+    cfg = plan.get("depth", True)
+    if cfg is False:
+        return None
+    if isinstance(cfg, str):
+        return cfg
+    if isinstance(cfg, dict) and cfg.get("prompt"):
+        return cfg["prompt"]
+
+    if isinstance(cfg, list) and cfg:
+        order = [str(x).strip() for x in cfg if str(x).strip()]
+    elif isinstance(cfg, dict) and cfg.get("order"):
+        order = [str(x).strip() for x in cfg["order"] if str(x).strip()]
+    else:
+        order = []
+        for L in reversed(plan.get("layers", [])):
+            desc = L.get("subject") or L.get("keep") or L["name"]
+            if L.get("kind") == "plate":
+                desc = f"the background/ground surfaces ({desc}), receding smoothly from near ground to far distance"
+            elif L.get("kind") == "extend":
+                desc = f"the farthest background/view ({desc}), darkest near-black or solid black at the sky/horizon"
+            order.append(desc)
+
+    ignore = (cfg.get("ignore") if isinstance(cfg, dict) else None) or (
+        "surface color, white snow/cloud/clothing brightness, sunlight, shadows, and surface textures"
+    )
+    numbered = "; ".join(f"({i}) {item}" for i, item in enumerate(order, 1))
+    return (
+        "Convert the input image into a high-precision pure grayscale monocular inverse-depth map "
+        "(disparity map) for 2.5D camera parallax, locked pixel-for-pixel to the exact geometry, "
+        "silhouettes, and framing of the input image with zero shift, cropping, or distortion. "
+        "Pure white (#FFFFFF) represents the closest distance to the camera and pure black (#000000) "
+        "represents the open sky or farthest infinite horizon. "
+        f"Completely ignore {ignore}—encode strictly physical 3D distance from the camera in this exact "
+        f"near-to-far order from brightest (closest) to darkest (farthest): {numbered}. "
+        "Render clean, crisp depth edges around foreground silhouettes and smooth, noise-free gradients "
+        "across receding ground, walls, roofs, water, and sky, as a full-bleed monochrome grayscale image."
+    )
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("project")
-    ap.add_argument("--only", help="comma-separated layer names to (re)generate")
-    ap.add_argument("--jobs", type=int, default=5)
+    ap.add_argument("--only", help="comma-separated layer names to (re)generate (use 'depth' for the depth map)")
+    ap.add_argument("--no-depth", action="store_true", help="skip generating the NB3 depth map")
+    ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--retries", type=int, default=3)
     ap.add_argument("--dry-run", action="store_true", help="print prompts only")
     a = ap.parse_args()
@@ -100,6 +143,11 @@ def main():
         refs = [source] + [proj / r for r in L.get("refs", [])]
         jobs.append((L["name"], prompt, ratio, refs, transparent))
         print(f"--- {L['name']}  ratio={ratio} transparent={transparent}\n{prompt}\n", file=sys.stderr)
+
+    depth_prompt = None if a.no_depth else build_depth_prompt(plan)
+    if depth_prompt and (only is None or "depth" in only):
+        jobs.append(("depth", depth_prompt, meta["ratio"], [source], False))
+        print(f"--- depth  ratio={meta['ratio']} transparent=False\n{depth_prompt}\n", file=sys.stderr)
     if a.dry_run:
         return 0
     if not agy_available():

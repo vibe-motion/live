@@ -10,10 +10,11 @@
 ## Schema
 ```json
 {
-  "fps": 30, "duration": 2.0, "zoom": "auto", "size": [1080, 1440],
-  "camera": {"x": 8, "y": 3.5, "fx": 1, "fy": 2, "phase_y": 0.4, "dolly": 0.012, "dolly_phase": 0.9,
-             "rumble": 0.0, "rumble_freq": [6, 14]},
-  "layers": [ { "name": "...", "depth": 0.5, "effects": [], "shadow": {}, "split": [], "phase_step": 1.7,
+  "fps": 30, "duration": 2.0, "zoom": "auto", "size": [1080, 1440], "depth_scale": 1.4,
+  "camera": {"x": 18, "y": 5.0, "fx": 1, "fy": 2, "phase_y": 0.4, "dolly": 0.03, "dolly_phase": 0.9,
+             "pivot": 0.5, "rumble": 0.0, "rumble_freq": [6, 14]},
+  "layers": [ { "name": "...", "depth": 0.6, "depth_mode": "continuous", "depth_strength": 1.0,
+                "effects": [], "shadow": {}, "split": [], "phase_step": 1.7,
                 "rumble": 1.0, "hidden": false } ],
   "fx": [ ... ]
 }
@@ -26,13 +27,16 @@
 |---|---|
 | `x`, `y` | Lissajous drift amplitude (design px) for a layer with depth 1 |
 | `fx`, `fy`, `phase_y` | integer frequencies (1, 2 = figure-8) and phase of the y term |
-| `dolly`, `dolly_phase` | push-in/out: scale = 1 + dolly·depth·sin(θ+phase) |
+| `dolly`, `dolly_phase` | push-in/out: scale = 1 + dolly·(depth − pivot)·sin(θ+phase) |
+| `pivot` | zero-parallax focal depth (default `0.0` for legacy flat scenes; auto-set ~`0.4–0.6` when depth maps are used so foreground and background orbit in opposite directions) |
 | `rumble`, `rumble_freq` | vertical vibration (design px), two integer harmonics; per layer multiplied by its `rumble` (default 1 for depth ≥ 0, 0.3 behind) |
 
 ### Layer fields
 | key | meaning |
 |---|---|
-| `depth` | parallax factor. ~0 = reference plane (barely moves), 1 = nearest subject, >1 foreground, **negative** = beyond the plate (seen through holes, moves opposite) |
+| `depth` | mean parallax depth for the layer (auto-measured from NB3 depth map when present). Adjust this scalar to pin a character/tree to the exact ground depth beneath its feet/roots |
+| `depth_mode` | `"continuous"` (per-pixel 2.5D warp from `layers/depth_<name>.png`, best for receding architecture, courtyards, roads, floors, mountains, sloped foreground railings) or `"rigid"` (flat plane, best for thin props or flat cutouts) |
+| `depth_strength` | `0–1` blend of internal 3D depth relief (`k(x,y) = depth + strength·(k_raw − k_med)`). Use `1.0` on architecture/terrain, `0.2–0.4` on people/trees for gentle volume without shear, `0.0` for rigid |
 | `shadow` | `{"blur": 10, "opacity": 0.18, "offset": [-3, 3], "depth": -0.12}` soft contact shadow drawn behind the layer |
 | `split` | list of boxes `[x0,y0,x1,y1]` or `{"box": [...], "pivot": [x,y], "effects": [...]}`; each piece animates independently (pivot default = bottom centre) |
 | `phase_step` | phase offset (rad) added per split piece so pieces don't move in unison |

@@ -49,6 +49,12 @@ Python API: `from nb3 import generate, generate_once, nearest_ratio, has_real_tr
   for plates — this is what makes parallax reveal plausible content.
 - For things seen through openings use `extend`: the reference is only the content source; ask for the native
   look (e.g. a photograph even if the frame is a sketch) and for it to extend beyond the visible area.
+- **Depth maps**: request a pure grayscale inverse-depth (disparity) map (`#FFFFFF` = closest, `#000000` = sky/infinity)
+  locked pixel-for-pixel at the matching ratio (`< 0.5 px` alignment verified). Always specify an explicit near-to-far
+  scene order and instruct the model to ignore snow/cloud/surface brightness — generic depth prompts suffer from albedo
+  inversions (bright clouds or snow reading closer than darker rocks). Combine depth maps with semantic layers rather than
+  single-image depth warping, and anchor a character's scalar `depth` to the ground beneath their feet if NB3 adds
+  portrait pop-out bias.
 
 ## Troubleshooting
 | Symptom | Fix |

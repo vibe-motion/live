@@ -74,13 +74,28 @@ def bbox_of(alpha, thr=0.05):
     return xs.min(), ys.min(), xs.max(), ys.max()
 
 
+def load_depth_map(path: Path, size: tuple[int, int]) -> np.ndarray:
+    """Load an 8-bit or 16-bit grayscale depth map into canvas-sized float32 [0, 1]."""
+    raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if raw is None:
+        raise FileNotFoundError(f"depth map not found: {path}")
+    if raw.ndim == 3:
+        raw = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
+    denom = 65535.0 if raw.dtype == np.uint16 else 255.0
+    d = raw.astype(np.float32) / denom
+    if (d.shape[1], d.shape[0]) != size:
+        d = cv2.resize(d, size, interpolation=cv2.INTER_LINEAR)
+    return np.clip(d, 0.0, 1.0)
+
+
 # ------------------------------------------------------------------ scene objects
 class Piece:
     """A renderable unit: a whole layer or one split box of it (canvas-space premultiplied RGBA)."""
 
-    def __init__(self, img, depth, effects, rumble, pivot, center, shadow, phase):
+    def __init__(self, img, depth, effects, rumble, pivot, center, shadow, phase, k_map=None):
         self.img, self.depth, self.effects, self.rumble = img, depth, effects, rumble
         self.pivot, self.center, self.phase = pivot, center, phase
+        self.k_map = k_map  # optional float32 canvas-space continuous depth field k(x, y)
         self.shadow = None
         if shadow:
             a = cv2.GaussianBlur(img[..., 3], (0, 0), max(0.5, shadow.get("blur", 10)))
@@ -103,9 +118,10 @@ class Renderer:
         self.dur = float(scene.get("duration", 2.0))
         self.n = round(self.fps * self.dur)
         cam = {"x": 8, "y": 3.5, "fx": 1, "fy": 2, "phase_y": 0.4, "dolly": 0.012, "dolly_phase": 0.9,
-               "rumble": 0.0, "rumble_freq": [6, 14]}
+               "pivot": 0.0, "rumble": 0.0, "rumble_freq": [6, 14]}
         cam.update(scene.get("camera", {}))
         self.cam = cam
+        self.depth_scale = float(scene.get("depth_scale", 1.4))
         self.yy, self.xx = np.mgrid[0:self.h, 0:self.w].astype(np.float32)
 
         info = {e["name"]: e for e in lj["layers"]}
@@ -129,6 +145,23 @@ class Renderer:
             self.layer_depth[L["name"]] = depth
             rumble = float(L.get("rumble", 1.0 if depth >= 0 else 0.3))
             effects = L.get("effects", [])
+
+            # Optional per-pixel continuous depth map: k(x,y) = depth + strength * (k_raw(x,y) - k_med)
+            k_map = None
+            depth_mode = L.get("depth_mode", "rigid")
+            depth_strength = float(L.get("depth_strength", 1.0 if depth_mode == "continuous" else 0.0))
+            dfile = L.get("depth_map") or e.get("depth_map")
+            if depth_mode == "continuous" and depth_strength > 0 and dfile and (proj / dfile).exists():
+                d_norm = load_depth_map(proj / dfile, self.size)
+                k_raw = d_norm * self.depth_scale
+                p50 = e.get("depth_stats", {}).get("p50")
+                if p50 is not None:
+                    k_med = float(p50) * self.depth_scale
+                else:
+                    vis = canvas[..., 3] > 0.5
+                    k_med = float(np.median(k_raw[vis])) if vis.any() else float(np.median(k_raw))
+                k_map = (depth + depth_strength * (k_raw - k_med)).astype(np.float32)
+
             splits = L.get("split")
             if splits:
                 step = float(L.get("phase_step", 1.7))
@@ -142,28 +175,41 @@ class Renderer:
                     pv = sp.get("pivot") if isinstance(sp, dict) else None
                     pivot = (pv[0] * self.S, pv[1] * self.S) if pv else ((x0 + x1) / 2, y1)
                     eff = (sp.get("effects") if isinstance(sp, dict) and "effects" in sp else effects)
-                    self.pieces.append(Piece(piece, depth, eff, rumble, pivot, ((x0 + x1) / 2, (y0 + y1) / 2),
-                                             L.get("shadow"), i * step))
+                    sp_depth = float(sp.get("depth", depth)) if isinstance(sp, dict) else depth
+                    self.pieces.append(Piece(piece, sp_depth, eff, rumble, pivot, ((x0 + x1) / 2, (y0 + y1) / 2),
+                                             L.get("shadow"), i * step, k_map=k_map))
             else:
                 bb = bbox_of(canvas[..., 3]) or (0, 0, self.w - 1, self.h - 1)
                 self.pieces.append(Piece(canvas, depth, effects, rumble, ((bb[0] + bb[2]) / 2, bb[3]),
-                                         ((bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2), L.get("shadow"), 0.0))
+                                         ((bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2), L.get("shadow"), 0.0,
+                                         k_map=k_map))
         self.zoom = self._auto_zoom() if scene.get("zoom", "auto") == "auto" else float(scene["zoom"])
         self._fx_setup()
 
     # ---------------------------------------------------------- camera / effects
     def _auto_zoom(self):
         c = self.cam
-        worst = 0.0
-        for name, img in self.static.items():
-            a = img[..., 3]
-            touches = min(a[0].mean(), a[-1].mean(), a[:, 0].mean(), a[:, -1].mean()) > 0.5
-            if touches:
-                d = abs(self.layer_depth[name])
-                worst = max(worst, d * max(abs(c["x"]), abs(c["y"])) + abs(c.get("rumble", 0)) * 1.3)
-        shift = 2 * worst * self.S / min(self.w, self.h)
-        dz = abs(c["dolly"]) * max([abs(d) for d in self.layer_depth.values()] or [0])
-        return round(1.0 + shift + dz + 0.01, 4)
+        piv = float(c.get("pivot", 0.0))
+        worst_x, worst_y, max_d = 0.0, 0.0, 0.0
+        for p in self.pieces:
+            a = p.img[..., 3]
+            if p.k_map is not None:
+                vis = a > 0.05
+                if not vis.any():
+                    continue
+                d_lo, d_hi = float(p.k_map[vis].min()) - piv, float(p.k_map[vis].max()) - piv
+                d_abs = max(abs(d_lo), abs(d_hi))
+            else:
+                d_abs = abs(p.depth - piv)
+            max_d = max(max_d, d_abs)
+            # Any layer touching the left/right/top/bottom border can expose edges when shifted inward
+            if max(a[:, 0].mean(), a[:, -1].mean()) > 0.08:
+                worst_x = max(worst_x, d_abs * abs(c["x"]))
+            if max(a[0].mean(), a[-1].mean()) > 0.08:
+                worst_y = max(worst_y, d_abs * abs(c["y"]) + abs(c.get("rumble", 0)) * abs(p.rumble) * 1.3)
+        shift = max(2 * worst_x * self.S / self.w, 2 * worst_y * self.S / self.h)
+        dz = abs(c["dolly"]) * max_d
+        return round(1.0 / max(0.5, 1.0 - shift - dz) + 0.008, 4)
 
     def cam_at(self, th):
         c = self.cam
@@ -173,8 +219,7 @@ class Renderer:
                 math.sin(th + c["dolly_phase"]),
                 c["rumble"] * (math.sin(f1 * th) + 0.4 * math.sin(f2 * th + 1.3)))
 
-    def piece_transform(self, p, th, cx, cy, dolly, rum, extra_depth=0.0, extra_off=(0, 0)):
-        d = p.depth + extra_depth
+    def piece_effects(self, p, th):
         S = self.S
         M = np.eye(3)
         bright = 1.0
@@ -202,9 +247,32 @@ class Renderer:
                 bright *= 1 + e.get("amp", 0.04) * math.sin(f * th + ph) + e.get("amp", 0.04) * 0.6 * math.sin(f2 * th + ph + 2.0)
             elif t in ("breathe", "sway"):
                 warps.append(e)
+        return M, bright, warps
+
+    def piece_transform(self, p, th, cx, cy, dolly, rum, extra_depth=0.0, extra_off=(0, 0)):
+        M, bright, warps = self.piece_effects(p, th)
+        d = (p.depth + extra_depth) - float(self.cam.get("pivot", 0.0))
+        S = self.S
         sc = 1 + self.cam["dolly"] * d * dolly
         P = T((cx * d + extra_off[0]) * S, (cy * d + rum * p.rumble + extra_off[1]) * S) @ about(self.w / 2, self.h / 2, sc)
         return P @ M, bright, warps
+
+    def warp_continuous(self, img, k_map, cx, cy, dolly, rum, rumble_mul, extra_depth=0.0, extra_off=(0, 0)):
+        """Per-pixel 2.5D depth warp via 5-iteration vectorized inverse lookup."""
+        S = self.S
+        piv = float(self.cam.get("pivot", 0.0)) - extra_depth
+        dg = float(self.cam["dolly"]) * dolly
+        cx0, cy0 = np.float32(self.w / 2.0), np.float32(self.h / 2.0)
+        dx = (self.xx - cx0 - np.float32(extra_off[0] * S)).astype(np.float32)
+        dy = (self.yy - cy0 - np.float32((rum * rumble_mul + extra_off[1]) * S)).astype(np.float32)
+        wx, wy = self.xx.copy(), self.yy.copy()
+        for _ in range(5):
+            k = cv2.remap(k_map, wx, wy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            de = k - np.float32(piv)
+            sc = np.maximum(np.float32(0.25), np.float32(1.0) + np.float32(dg) * de)
+            wx = (cx0 + (dx - np.float32(cx * S) * de) / sc).astype(np.float32)
+            wy = (cy0 + (dy - np.float32(cy * S) * de) / sc).astype(np.float32)
+        return cv2.remap(img, wx, wy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
 
     def _pivot(self, e, p, default):
         pv = e.get("pivot", default)
@@ -260,7 +328,7 @@ class Renderer:
             typ = e["type"]
             if typ in ("glow", "sheen"):
                 m4, bb = self.masks[e["mask"]]
-                d = self.layer_depth[e["mask"]]
+                d = self.layer_depth[e["mask"]] - float(self.cam.get("pivot", 0.0))
                 sc = 1 + self.cam["dolly"] * d * dolly
                 P = T(cx * d * S, (cy * d + rum) * S) @ about(self.w / 2, self.h / 2, sc)
                 mask = warp(m4, P, self.size)[..., 3]
@@ -300,11 +368,25 @@ class Renderer:
             if p.shadow:
                 sh, cfg = p.shadow
                 off = cfg.get("offset", [-3, 3])
-                M, _, _ = self.piece_transform(p, th, cx, cy, dolly, rum, cfg.get("depth", -0.12), off)
-                canvas = over(canvas, warp(sh, M, self.size))
-            M, bright, warps = self.piece_transform(p, th, cx, cy, dolly, rum)
-            img = self.apply_warps(p.img, warps, th, p) if warps else p.img
-            layer = warp(img, M, self.size)
+                if p.k_map is not None:
+                    M_eff, _, _ = self.piece_effects(p, th)
+                    sh_img = warp(sh, M_eff, self.size) if not np.allclose(M_eff, np.eye(3)) else sh
+                    sh_layer = self.warp_continuous(sh_img, p.k_map, cx, cy, dolly, rum, p.rumble,
+                                                    cfg.get("depth", -0.12), off)
+                else:
+                    M, _, _ = self.piece_transform(p, th, cx, cy, dolly, rum, cfg.get("depth", -0.12), off)
+                    sh_layer = warp(sh, M, self.size)
+                canvas = over(canvas, sh_layer)
+            if p.k_map is not None:
+                M_eff, bright, warps = self.piece_effects(p, th)
+                img = self.apply_warps(p.img, warps, th, p) if warps else p.img
+                if not np.allclose(M_eff, np.eye(3)):
+                    img = warp(img, M_eff, self.size)
+                layer = self.warp_continuous(img, p.k_map, cx, cy, dolly, rum, p.rumble)
+            else:
+                M, bright, warps = self.piece_transform(p, th, cx, cy, dolly, rum)
+                img = self.apply_warps(p.img, warps, th, p) if warps else p.img
+                layer = warp(img, M, self.size)
             if bright != 1.0:
                 layer[..., :3] *= bright
             canvas = over(canvas, layer)
