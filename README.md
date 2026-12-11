@@ -13,6 +13,7 @@ image ──prepare──▶ plan.json ──Nano Banana 3──▶ layers ─�
 - macOS，Xcode 命令行工具（`xcode-select --install`），带 libx264 的 `ffmpeg` / `ffprobe`
 - **Antigravity CLI（`agy`）**：已交互式登录过一次，并且账号可以使用 **Nano Banana 3**。生图调用已经集成在 `scripts/nb3.py` 里，不需要其他 skill
 - `uv`（可选，没有时会改用 `python3 -m venv`）
+>  **还没搞定gemini？** 联系 微信 L0wiQ-UsEr
 
 ## 安装 / Install
 
