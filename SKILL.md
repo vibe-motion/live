@@ -1,9 +1,9 @@
 ---
 name: image-live-loop
-description: 把一张图片用 Nano Banana 3 拆解为图层，设计成 2 秒无缝循环的 2.5D 视差动画，再转为 iPhone 实况照片（Live Photo .pvt）。Use when the user wants to turn a still image / illustration / photo into layered parallax motion, a seamless loop video, or an iPhone Live Photo — e.g. "图片拆图层做动画", "2.5D 动起来", "做成 live 图/实况照片", "parallax loop from an image". Requires macOS and the Antigravity CLI (agy) with Nano Banana 3 access.
+description: 把一张图片用 Nano Banana 3 拆解为图层与深度图，设计 2–3 秒的 2.5D 分层动画（视差主导时做无缝循环，氛围/叙事向优先自然单程运镜与光影），再转为 iPhone 实况照片（Live Photo .pvt）。Use when the user wants to turn a still image / illustration / photo into an iPhone Live Photo, layered 2.5D motion, atmospheric push-in, or parallax loop — e.g. "图片拆图层做动画", "2.5D 动起来", "做成 live 图/实况照片", "parallax loop from an image". Requires macOS and the Antigravity CLI (agy) with Nano Banana 3 access.
 ---
 
-# Image → layers → 2 s 2.5D loop → iPhone Live Photo
+# Image → layers → 2.5D motion → iPhone Live Photo
 
 Self-contained pipeline. Nano Banana 3 access (via `agy`) is bundled in `scripts/nb3.py`; no
 other skill is needed.
@@ -59,26 +59,34 @@ If a layer is wrong or the depth map has an albedo inversion (e.g., bright snow/
 `plan.json` (use a custom near→far `"depth"` list) and re-run step 3 with `--only`, then step 4.
 
 ### 5. Design the motion and render
-Edit `PROJECT/scene.json`: `depth`, `depth_mode` (`"continuous"` for receding terrain/architecture/ground/sloped
-foregrounds vs `"rigid"` for flat cutouts), `depth_strength` (`0–1`), `camera.pivot`, splits for groups, per-layer
-effects (`bounce`, `rock`, `float`, `pulse`, `breathe`, `sway`, `flicker`, `spin`), shadows, and fx. Effect catalog
-and scene recipes: [references/motion-recipes.md](references/motion-recipes.md).
+
+**Loop vs. one-shot policy (important):**
+- **Seamless looping (`"loop": true`) is optional** — use it **only when a parallax camera move is explicitly the main animation** (e.g. orbital / figure-8 2.5D parallax, 2.0 s, integer `freq`).
+- **Otherwise, do NOT force looping.** For atmospheric, portrait, cinematic, or narrative Live Photos (slow push-in, drifting light/mist/particles, wind-blown hair, quiet character moment), set `"loop": false` (`duration`: 2.0–3.0 s at 30 fps) and prioritize mood, pacing, and storytelling — using `render.py`'s one-shot camera (`drift`, `dolly_to`, `push`, `ease`) and layer effects (`drift`, fractional `freq`), **or** a custom scene-specific renderer on top of the extracted NB3 layers & depth maps, then pack directly with `make_live.py`.
+
+Edit `PROJECT/scene.json`: `loop` (`true` for parallax loops, `false` for one-shot), `duration` (2.0–3.0 s), `depth`,
+`depth_mode` (`"continuous"` for receding terrain/architecture/ground/sloped foregrounds vs `"rigid"` for flat
+cutouts), `depth_strength` (`0–1`), `camera` (`orbit` or `oneshot` + `pivot`), splits for groups, per-layer
+effects (`drift`, `bounce`, `rock`, `float`, `pulse`, `breathe`, `sway`, `flicker`, `spin`), shadows, and fx.
+Effect catalog and scene recipes: [references/motion-recipes.md](references/motion-recipes.md).
 ```bash
 $PY $SK/scripts/render.py PROJECT --frames 0,15,30,45   # quick preview -> out/contact.jpg
-$PY $SK/scripts/render.py PROJECT                       # all frames -> out/loop.mp4 + loop-seam score
+$PY $SK/scripts/render.py PROJECT                       # all frames -> out/loop.mp4 (loop=true) or out/live.mp4 (loop=false)
 ```
-View `out/contact.jpg`. Keep motion subtle and story-driven; the seam ratio should be ~0.7–1.3.
+View `out/contact.jpg`. Keep motion subtle and story-driven; when `"loop": true`, check the loop-seam ratio (~0.7–1.3).
+When `"loop": false`, judge pacing, atmosphere, and the midpoint cover frame instead.
 
 ### 6. Live Photo
 ```bash
-$PY $SK/scripts/make_live.py PROJECT            # -> PROJECT/out/<project>.pvt
-$PY $SK/scripts/make_live.py any.mp4 -o x.pvt   # any 0.1–3 s clip
+$PY $SK/scripts/make_live.py PROJECT            # auto-picks latest out/live.mp4 or out/loop.mp4 -> PROJECT/out/<project>.pvt
+$PY $SK/scripts/make_live.py any.mp4 -o x.pvt   # any 0.1–3 s clip (including custom-rendered scenes)
 ```
 Transcodes to 30 fps H.264 High@4.2 (≤1080×1920 / 1920×1080), writes the content identifier and native
-still-image-time marker at the midpoint, packs `.pvt`, and verifies everything. Never overwrites an existing `.pvt`.
+still-image-time marker at the midpoint, packs `.pvt`, and verifies everything. Never overwrites an existing `.pvt`
+when invoked with `-o`.
 
 ## Deliver
-- `out/loop.mp4` (2 s seamless loop), `out/<name>.pvt` (Live Photo), `layers/*.png` (the decomposition).
+- `out/live.mp4` (one-shot) or `out/loop.mp4` (seamless parallax loop), `out/<name>.pvt` (Live Photo), `layers/*.png` (the decomposition).
 - Tell the user: AirDrop the whole `.pvt` package (Finder → Share → AirDrop) and it lands in Photos as a Live
   Photo; do not rename only the outer folder (package, JPG and MOV must share one basename).
 - Mention anything you changed or could not get right (crop, regenerated layers, artifacts).

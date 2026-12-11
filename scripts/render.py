@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Step 4 — render a seamless 2.5D loop from layers.json + scene.json, encode MP4.
+"""Step 4 — render a 2.5D Live Photo clip (seamless parallax loop or one-shot) and encode MP4.
 
-All motion uses integer harmonics of theta = 2*pi*t/duration, so the last frame flows into the
-first. Units: positions/amplitudes in DESIGN px (= source.png pixels), angles in degrees,
-phases in radians, `freq` = whole cycles per loop. Schema: references/motion-recipes.md.
+Set `"loop": true` (default, backward compatible) for seamless parallax loops where all motion uses
+integer harmonics of theta = 2*pi*t/duration so the last frame flows into the first (writes
+`out/loop.mp4` + loop-seam score). Set `"loop": false` for non-looping atmospheric / cinematic /
+narrative Live Photos with eased one-shot camera & layer motion (writes `out/live.mp4`).
+
+Units: positions/amplitudes in DESIGN px (= source.png pixels), angles in degrees, phases in
+radians. Schema: references/motion-recipes.md.
 
 Outputs (in PROJECT_DIR):
   frames/f000.png ...     rendered frames
-  out/loop.mp4            H.264 yuv420p, CRF 16
+  out/loop.mp4            H.264 yuv420p, CRF 16 (when loop=true)
+  out/live.mp4            H.264 yuv420p, CRF 16 (when loop=false)
   out/contact.jpg         4 frames side by side
-  prints a loop-seam score (last->first diff vs typical frame diff; ~1.0 = seamless)
+  prints a loop-seam score when loop=true (last->first diff vs typical frame diff; ~1.0 = seamless)
 
 usage: render.py PROJECT_DIR [--frames 0,15,30,45] [--no-video] [--scene scene.json]
 """
@@ -74,6 +79,23 @@ def bbox_of(alpha, thr=0.05):
     return xs.min(), ys.min(), xs.max(), ys.max()
 
 
+def ease_curve(u: float, kind: str = "smoothstep") -> float:
+    u = max(0.0, min(1.0, float(u)))
+    if kind == "linear":
+        return u
+    if kind in ("smoothstep", "ease_in_out"):
+        return u * u * (3.0 - 2.0 * u)
+    if kind == "smootherstep":
+        return u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+    if kind in ("ease_out", "cubic_out"):
+        return 1.0 - (1.0 - u) ** 3
+    if kind in ("ease_in", "cubic_in"):
+        return u ** 3
+    if kind == "sine_in_out":
+        return 0.5 - 0.5 * math.cos(math.pi * u)
+    raise ValueError(f"unknown ease curve: {kind!r}")
+
+
 def load_depth_map(path: Path, size: tuple[int, int]) -> np.ndarray:
     """Load an 8-bit or 16-bit grayscale depth map into canvas-sized float32 [0, 1]."""
     raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
@@ -116,10 +138,22 @@ class Renderer:
         self.S = self.w / self.W0                     # design px -> canvas px
         self.fps = int(scene.get("fps", 30))
         self.dur = float(scene.get("duration", 2.0))
-        self.n = round(self.fps * self.dur)
-        cam = {"x": 8, "y": 3.5, "fx": 1, "fy": 2, "phase_y": 0.4, "dolly": 0.012, "dolly_phase": 0.9,
-               "pivot": 0.0, "rumble": 0.0, "rumble_freq": [6, 14]}
-        cam.update(scene.get("camera", {}))
+        self.n = max(1, round(self.fps * self.dur))
+        self.loop = bool(scene.get("loop", True))
+        raw_cam = scene.get("camera", {})
+        cam_mode = raw_cam.get("mode", "orbit" if self.loop else "oneshot")
+        if cam_mode == "loop":
+            cam_mode = "orbit"
+        if cam_mode not in ("orbit", "oneshot"):
+            raise ValueError(f"unknown camera.mode: {cam_mode!r}")
+        self.cam_mode = cam_mode
+        if cam_mode == "orbit":
+            cam = {"x": 8, "y": 3.5, "fx": 1, "fy": 2, "phase_y": 0.4, "dolly": 0.012, "dolly_phase": 0.9,
+                   "pivot": 0.0, "rumble": 0.0, "rumble_freq": [6, 14]}
+        else:
+            cam = {"x": 0.0, "y": 0.0, "dolly": 0.0, "dolly_from": 0.0, "ease": "smoothstep",
+                   "push": 0.0, "push_from": 0.0, "pivot": 0.0, "rumble": 0.0, "rumble_freq": [6, 14]}
+        cam.update(raw_cam)
         self.cam = cam
         self.depth_scale = float(scene.get("depth_scale", 1.4))
         self.yy, self.xx = np.mgrid[0:self.h, 0:self.w].astype(np.float32)
@@ -187,9 +221,39 @@ class Renderer:
         self._fx_setup()
 
     # ---------------------------------------------------------- camera / effects
+    def _oneshot_cam_spec(self):
+        c = self.cam
+        if "from" in c or "to" in c:
+            p0 = c.get("from", [0.0, 0.0])
+            p1 = c.get("to", [0.0, 0.0])
+            x0, y0 = float(p0[0]), float(p0[1])
+            x1, y1 = float(p1[0]), float(p1[1])
+        else:
+            dr = c["drift"] if "drift" in c else [c.get("x", 0.0), c.get("y", 0.0)]
+            dx, dy = float(dr[0]), float(dr[1])
+            if c.get("centered", True):
+                x0, y0, x1, y1 = -0.5 * dx, -0.5 * dy, 0.5 * dx, 0.5 * dy
+            else:
+                x0, y0, x1, y1 = 0.0, 0.0, dx, dy
+        d0 = float(c.get("dolly_from", 0.0))
+        d1 = float(c.get("dolly_to", c.get("dolly", 0.0)))
+        z0 = float(c.get("push_from", 0.0))
+        z1 = float(c.get("push_to", c.get("push", 0.0)))
+        return (x0, y0), (x1, y1), (d0, d1), (z0, z1)
+
     def _auto_zoom(self):
         c = self.cam
         piv = float(c.get("pivot", 0.0))
+        if self.cam_mode == "orbit":
+            max_cx, max_cy = abs(float(c["x"])), abs(float(c["y"]))
+            max_dg = abs(float(c["dolly"]))
+            push_margin = 0.0
+        else:
+            (x0, y0), (x1, y1), (d0, d1), (z0, z1) = self._oneshot_cam_spec()
+            max_cx = max(abs(x0), abs(x1))
+            max_cy = max(abs(y0), abs(y1))
+            max_dg = max(abs(d0), abs(d1))
+            push_margin = max(0.0, -min(z0, z1))
         worst_x, worst_y, max_d = 0.0, 0.0, 0.0
         for p in self.pieces:
             a = p.img[..., 3]
@@ -204,64 +268,96 @@ class Renderer:
             max_d = max(max_d, d_abs)
             # Any layer touching the left/right/top/bottom border can expose edges when shifted inward
             if max(a[:, 0].mean(), a[:, -1].mean()) > 0.08:
-                worst_x = max(worst_x, d_abs * abs(c["x"]))
+                worst_x = max(worst_x, d_abs * max_cx)
             if max(a[0].mean(), a[-1].mean()) > 0.08:
-                worst_y = max(worst_y, d_abs * abs(c["y"]) + abs(c.get("rumble", 0)) * abs(p.rumble) * 1.3)
+                worst_y = max(worst_y, d_abs * max_cy + abs(c.get("rumble", 0)) * abs(p.rumble) * 1.3)
         shift = max(2 * worst_x * self.S / self.w, 2 * worst_y * self.S / self.h)
-        dz = abs(c["dolly"]) * max_d
+        dz = max_dg * max_d + push_margin
+        if shift == 0.0 and dz == 0.0:
+            return 1.0
         return round(1.0 / max(0.5, 1.0 - shift - dz) + 0.008, 4)
 
-    def cam_at(self, th):
+    def cam_at(self, t, th):
         c = self.cam
         f1, f2 = c["rumble_freq"]
-        return (c["x"] * math.sin(c["fx"] * th),
-                c["y"] * math.sin(c["fy"] * th + c["phase_y"]),
-                math.sin(th + c["dolly_phase"]),
-                c["rumble"] * (math.sin(f1 * th) + 0.4 * math.sin(f2 * th + 1.3)))
+        rum = c["rumble"] * (math.sin(f1 * th) + 0.4 * math.sin(f2 * th + 1.3))
+        if self.cam_mode == "orbit":
+            return (c["x"] * math.sin(c["fx"] * th),
+                    c["y"] * math.sin(c["fy"] * th + c["phase_y"]),
+                    c["dolly"] * math.sin(th + c["dolly_phase"]),
+                    rum,
+                    1.0)
+        (x0, y0), (x1, y1), (d0, d1), (z0, z1) = self._oneshot_cam_spec()
+        u = ease_curve(t, c.get("ease", "smoothstep"))
+        cx = x0 + (x1 - x0) * u
+        cy = y0 + (y1 - y0) * u
+        dg = d0 + (d1 - d0) * u
+        push_scale = max(0.25, 1.0 + z0 + (z1 - z0) * u)
+        return cx, cy, dg, rum, push_scale
 
-    def piece_effects(self, p, th):
+    def _freq(self, val):
+        return int(val) if self.loop else float(val)
+
+    def piece_effects(self, p, t, th):
         S = self.S
         M = np.eye(3)
         bright = 1.0
         warps = []
         for e in p.effects:
-            t = e.get("type")
-            f = int(e.get("freq", 1))
+            typ = e.get("type")
+            f = self._freq(e.get("freq", 1))
             ph = float(e.get("phase", 0)) + p.phase
-            if t == "float":
+            if typ == "float":
                 M = T(e.get("x", 0) * S * math.sin(f * th + ph), e.get("y", 0) * S * math.sin(f * th + ph + 0.5 * math.pi)) @ M
-            elif t == "bounce":
+            elif typ == "drift":
+                t0, t1 = float(e.get("start", 0.0)), float(e.get("end", 1.0))
+                u = (t - t0) / max(t1 - t0, 1e-6)
+                w = ease_curve(u, e.get("ease", "smoothstep"))
+                if e.get("centered", True):
+                    w -= 0.5
+                dx = float(e.get("x", 0.0)) * S * w
+                dy = float(e.get("y", 0.0)) * S * w
+                sc = 1.0 + float(e.get("scale", 0.0)) * w
+                deg = float(e.get("deg", 0.0)) * w
+                if sc != 1.0 or deg != 0.0:
+                    pv = self._pivot(e, p, "center")
+                    M = about(*pv, scale=sc, deg=deg) @ M
+                if dx != 0.0 or dy != 0.0:
+                    M = T(dx, dy) @ M
+                if "bright" in e:
+                    bright *= max(0.0, 1.0 + float(e["bright"]) * w)
+            elif typ == "bounce":
                 hop = -e.get("amp", 1.5) * max(0.0, math.sin(f * th + ph)) ** e.get("sharp", 3)
                 M = T(0, hop * S) @ M
-            elif t == "rock":
+            elif typ == "rock":
                 pv = self._pivot(e, p, "bottom")
                 M = about(*pv, deg=e.get("deg", 0.5) * math.sin(f * th + ph + 0.8)) @ M
-            elif t == "pulse":
+            elif typ == "pulse":
                 pv = self._pivot(e, p, "center")
                 M = about(*pv, scale=1 + e.get("amp", 0.01) * math.sin(f * th + ph)) @ M
-            elif t == "spin":
+            elif typ == "spin":
                 pv = self._pivot(e, p, "center")
-                M = about(*pv, deg=-360.0 * int(e.get("turns", 1)) * (th / TAU)) @ M
-            elif t == "flicker":
-                f2 = int(e.get("freq2", 2 * f + 2))
+                turns = self._freq(e.get("turns", 1))
+                M = about(*pv, deg=-360.0 * turns * (th / TAU)) @ M
+            elif typ == "flicker":
+                f2 = self._freq(e.get("freq2", 2 * f + 2))
                 bright *= 1 + e.get("amp", 0.04) * math.sin(f * th + ph) + e.get("amp", 0.04) * 0.6 * math.sin(f2 * th + ph + 2.0)
-            elif t in ("breathe", "sway"):
+            elif typ in ("breathe", "sway"):
                 warps.append(e)
         return M, bright, warps
 
-    def piece_transform(self, p, th, cx, cy, dolly, rum, extra_depth=0.0, extra_off=(0, 0)):
-        M, bright, warps = self.piece_effects(p, th)
+    def piece_transform(self, p, t, th, cx, cy, dg, rum, extra_depth=0.0, extra_off=(0, 0)):
+        M, bright, warps = self.piece_effects(p, t, th)
         d = (p.depth + extra_depth) - float(self.cam.get("pivot", 0.0))
         S = self.S
-        sc = 1 + self.cam["dolly"] * d * dolly
+        sc = 1 + dg * d
         P = T((cx * d + extra_off[0]) * S, (cy * d + rum * p.rumble + extra_off[1]) * S) @ about(self.w / 2, self.h / 2, sc)
         return P @ M, bright, warps
 
-    def warp_continuous(self, img, k_map, cx, cy, dolly, rum, rumble_mul, extra_depth=0.0, extra_off=(0, 0)):
+    def warp_continuous(self, img, k_map, cx, cy, dg, rum, rumble_mul, extra_depth=0.0, extra_off=(0, 0)):
         """Per-pixel 2.5D depth warp via 5-iteration vectorized inverse lookup."""
         S = self.S
         piv = float(self.cam.get("pivot", 0.0)) - extra_depth
-        dg = float(self.cam["dolly"]) * dolly
         cx0, cy0 = np.float32(self.w / 2.0), np.float32(self.h / 2.0)
         dx = (self.xx - cx0 - np.float32(extra_off[0] * S)).astype(np.float32)
         dy = (self.yy - cy0 - np.float32((rum * rumble_mul + extra_off[1]) * S)).astype(np.float32)
@@ -286,7 +382,7 @@ class Renderer:
         S = self.S
         mx, my = self.xx.copy(), self.yy.copy()
         for e in warps:
-            f = int(e.get("freq", 1))
+            f = self._freq(e.get("freq", 1))
             ph = float(e.get("phase", 0)) + p.phase
             if e["type"] == "breathe":
                 py = e.get("pivot_y", p.pivot[1] / S) * S
@@ -322,18 +418,18 @@ class Renderer:
                 bb = bbox_of(hole, 0.5) or (0, 0, self.w - 1, self.h - 1)
                 self.masks[m] = (np.dstack([hole] * 4), bb)
 
-    def apply_fx(self, canvas, th, t, cx, cy, dolly, rum):
+    def apply_fx(self, canvas, th, t, cx, cy, dg, rum):
         S = self.S
         for e in self.fx:
             typ = e["type"]
             if typ in ("glow", "sheen"):
                 m4, bb = self.masks[e["mask"]]
                 d = self.layer_depth[e["mask"]] - float(self.cam.get("pivot", 0.0))
-                sc = 1 + self.cam["dolly"] * d * dolly
+                sc = 1 + dg * d
                 P = T(cx * d * S, (cy * d + rum) * S) @ about(self.w / 2, self.h / 2, sc)
                 mask = warp(m4, P, self.size)[..., 3]
                 if typ == "glow":
-                    f = int(e.get("freq", 4))
+                    f = self._freq(e.get("freq", 4))
                     k = 0.5 + 0.5 * math.sin(f * th) * 0.6 + 0.2 * math.sin((2 * f + 2) * th + 2.0)
                     g = cv2.GaussianBlur(mask, (0, 0), e.get("blur", 60) * S / 1.5)
                     canvas[..., :3] += (g * e.get("strength", 0.05) * k)[..., None]
@@ -360,39 +456,39 @@ class Renderer:
 
     # ---------------------------------------------------------- frame
     def frame(self, i):
-        t = i / self.n
+        t = (i / self.n) if self.loop else (i / max(1, self.n - 1))
         th = TAU * t
-        cx, cy, dolly, rum = self.cam_at(th)
+        cx, cy, dg, rum, push_scale = self.cam_at(t, th)
         canvas = np.zeros((self.h, self.w, 4), np.float32)
         for p in self.pieces:
             if p.shadow:
                 sh, cfg = p.shadow
                 off = cfg.get("offset", [-3, 3])
                 if p.k_map is not None:
-                    M_eff, _, _ = self.piece_effects(p, th)
+                    M_eff, _, _ = self.piece_effects(p, t, th)
                     sh_img = warp(sh, M_eff, self.size) if not np.allclose(M_eff, np.eye(3)) else sh
-                    sh_layer = self.warp_continuous(sh_img, p.k_map, cx, cy, dolly, rum, p.rumble,
+                    sh_layer = self.warp_continuous(sh_img, p.k_map, cx, cy, dg, rum, p.rumble,
                                                     cfg.get("depth", -0.12), off)
                 else:
-                    M, _, _ = self.piece_transform(p, th, cx, cy, dolly, rum, cfg.get("depth", -0.12), off)
+                    M, _, _ = self.piece_transform(p, t, th, cx, cy, dg, rum, cfg.get("depth", -0.12), off)
                     sh_layer = warp(sh, M, self.size)
                 canvas = over(canvas, sh_layer)
             if p.k_map is not None:
-                M_eff, bright, warps = self.piece_effects(p, th)
+                M_eff, bright, warps = self.piece_effects(p, t, th)
                 img = self.apply_warps(p.img, warps, th, p) if warps else p.img
                 if not np.allclose(M_eff, np.eye(3)):
                     img = warp(img, M_eff, self.size)
-                layer = self.warp_continuous(img, p.k_map, cx, cy, dolly, rum, p.rumble)
+                layer = self.warp_continuous(img, p.k_map, cx, cy, dg, rum, p.rumble)
             else:
-                M, bright, warps = self.piece_transform(p, th, cx, cy, dolly, rum)
+                M, bright, warps = self.piece_transform(p, t, th, cx, cy, dg, rum)
                 img = self.apply_warps(p.img, warps, th, p) if warps else p.img
                 layer = warp(img, M, self.size)
             if bright != 1.0:
                 layer[..., :3] *= bright
             canvas = over(canvas, layer)
-        canvas = self.apply_fx(canvas, th, t, cx, cy, dolly, rum)
+        canvas = self.apply_fx(canvas, th, t, cx, cy, dg, rum)
         rgb = np.clip(canvas[..., :3], 0, 1)
-        Z = about(self.w / 2, self.h / 2, self.zoom)
+        Z = about(self.w / 2, self.h / 2, self.zoom * push_scale)
         rgb = cv2.warpAffine(rgb, np.float32(Z[:2]), self.size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
         return (rgb * 255 + 0.5).astype(np.uint8)
 
@@ -412,15 +508,24 @@ def main():
     if not a.frames and fdir.exists():
         shutil.rmtree(fdir)
     fdir.mkdir(exist_ok=True)
-    idx = [int(x) for x in a.frames.split(",")] if a.frames else list(range(R.n))
-    print(f"canvas {R.w}x{R.h}  {R.fps}fps x {R.n} frames  zoom={R.zoom}  pieces={len(R.pieces)}")
+    if a.frames:
+        idx = [((int(x) % R.n) if R.loop else max(0, min(R.n - 1, int(x)))) for x in a.frames.split(",")]
+    else:
+        idx = list(range(R.n))
+    mode = f"{'loop' if R.loop else 'oneshot'}/{R.cam_mode}"
+    print(f"canvas {R.w}x{R.h}  {R.fps}fps x {R.n} frames  mode={mode}  zoom={R.zoom}  pieces={len(R.pieces)}")
     for i in idx:
-        Image.fromarray(R.frame(i % R.n)).save(fdir / f"f{i % R.n:03d}.png")
+        Image.fromarray(R.frame(i)).save(fdir / f"f{i:03d}.png")
 
     out = proj / "out"
     out.mkdir(exist_ok=True)
-    picks = idx if a.frames else [0, R.n // 4, R.n // 2, 3 * R.n // 4]
-    ims = [Image.open(fdir / f"f{i % R.n:03d}.png") for i in picks]
+    if a.frames:
+        picks = idx
+    elif R.loop:
+        picks = [0, R.n // 4, R.n // 2, 3 * R.n // 4]
+    else:
+        picks = [0, round((R.n - 1) / 3), round(2 * (R.n - 1) / 3), R.n - 1]
+    ims = [Image.open(fdir / f"f{i:03d}.png") for i in picks]
     tw = 360
     th_ = round(R.h * tw / R.w)
     sheet = Image.new("RGB", (tw * len(ims), th_))
@@ -431,16 +536,19 @@ def main():
     if a.frames:
         return
 
-    f = lambda i: np.asarray(Image.open(fdir / f"f{i:03d}.png")).astype(np.float32)
-    seam = np.abs(f(R.n - 1) - f(0)).mean()
-    # compare with the two neighbouring steps (motion speed varies over the loop)
-    typ = (np.abs(f(R.n - 2) - f(R.n - 1)).mean() + np.abs(f(0) - f(1)).mean()) / 2
-    ratio = seam / max(typ, 1e-6)
-    print(f"loop seam: last->first {seam:.2f} vs neighbours {typ:.2f}  (ratio {ratio:.2f}; 0.7-1.3 = seamless)"
-          + ("" if 0.6 < ratio < 1.4 else "  !! check for non-integer freq / one-shot motion"))
+    if R.loop and R.n >= 3:
+        f = lambda i: np.asarray(Image.open(fdir / f"f{i:03d}.png")).astype(np.float32)
+        seam = np.abs(f(R.n - 1) - f(0)).mean()
+        # compare with the two neighbouring steps (motion speed varies over the loop)
+        typ = (np.abs(f(R.n - 2) - f(R.n - 1)).mean() + np.abs(f(0) - f(1)).mean()) / 2
+        ratio = seam / max(typ, 1e-6)
+        print(f"loop seam: last->first {seam:.2f} vs neighbours {typ:.2f}  (ratio {ratio:.2f}; 0.7-1.3 = seamless)"
+              + ("" if 0.6 < ratio < 1.4 else "  !! check for non-integer freq / one-shot motion"))
+    elif not R.loop:
+        print(f"one-shot render (loop=false): midpoint cover frame ~f{R.n // 2:03d}.png")
 
     if not a.no_video:
-        mp4 = out / "loop.mp4"
+        mp4 = out / ("loop.mp4" if R.loop else "live.mp4")
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(R.fps), "-i", str(fdir / "f%03d.png"),
                         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "16", "-preset", "slow",
                         "-movflags", "+faststart", str(mp4)], check=True)

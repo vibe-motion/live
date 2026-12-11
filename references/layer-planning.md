@@ -2,7 +2,10 @@
 
 ## Principles
 - **3–6 layers**, ordered **back → front**. Each extra layer costs one generation (~40 s, parallel) and adds
-  parallax depth; more than 6 rarely reads better in 2 s.
+  depth / independent motion; more than 6 rarely reads better in a 2–3 s Live Photo.
+- Plan layers for the motion the image actually wants — whether that is a **seamless 2.5D parallax loop**
+  (when parallax is the main animation) or a **one-shot atmospheric / narrative Live Photo** (slow push-in,
+  drifting light/clouds/mist, swaying hair/foliage, or a custom per-scene renderer).
 - Split by **depth**, not by object type: things at the same distance that move together can share a layer
   (split them later in `scene.json` with `split` boxes, e.g. several suitcases on one rack).
 - Exactly **one `plate`** usually: the backmost full-frame surface with every cutout removed. It must not

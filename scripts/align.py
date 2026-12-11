@@ -294,7 +294,7 @@ def scene_draft(entries, hole_layer, has_depth: bool = False):
     fx += [{"type": "vignette", "amount": 0.18}, {"type": "grain", "amount": 0.012}]
     cam = {"x": 18, "y": 5.0, "dolly": 0.03, "pivot": pivot, "rumble": 0.0} if has_depth else \
         {"x": 8, "y": 3.5, "dolly": 0.012, "rumble": 0.0}
-    scene = {"fps": 30, "duration": 2.0, "zoom": "auto", "camera": cam, "layers": layers, "fx": fx}
+    scene = {"loop": True, "fps": 30, "duration": 2.0, "zoom": "auto", "camera": cam, "layers": layers, "fx": fx}
     if has_depth:
         scene["depth_scale"] = depth_scale
     return scene
