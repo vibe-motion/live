@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Step 5 — convert the rendered clip (out/live.mp4 or out/loop.mp4) into an iPhone Live Photo (.pvt).
+"""Optional export — convert the rendered clip (out/live.mp4 or out/loop.mp4) into an iPhone Live Photo (.pvt).
 
 usage: make_live.py PROJECT_DIR [--name NAME] [--start 0] [--end 3]
        make_live.py VIDEO.mp4 -o OUT.pvt          (any video; 0.1-3 s clip)
@@ -36,9 +36,6 @@ def main():
             del rest[k:k + 2]
         src = _find_project_video(proj)
         out = proj / "out" / f"{name}.pvt"
-        if out.exists():
-            import shutil
-            shutil.rmtree(out)
         args = [str(src), "-o", str(out), *rest]
     return live_cli(args)
 

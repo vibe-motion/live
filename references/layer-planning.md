@@ -1,11 +1,16 @@
 # Planning the layer split (`plan.json`)
 
 ## Principles
-- **3–6 layers**, ordered **back → front**. Each extra layer costs one generation (~40 s, parallel) and adds
-  depth / independent motion; more than 6 rarely reads better in a 2–3 s Live Photo.
-- Plan layers for the motion the image actually wants — whether that is a **seamless 2.5D parallax loop**
-  (when parallax is the main animation) or a **one-shot atmospheric / narrative Live Photo** (slow push-in,
-  drifting light/clouds/mist, swaying hair/foliage, or a custom per-scene renderer).
+- Start with the action. Separate surfaces that reveal, occlude, deform or move independently.
+  Three to six layers are often enough. For fine effects on a single surface, add a matte.
+- Use the original source wherever exact identity, typography or geometry matters. Ask Nano Banana 3
+  to fill exposed surfaces, complete hidden edges and create missing lighting or material passes.
+- Use a top-level `"masks": {"water": "the pond surface excluding the stone rim and lily pads"}`
+  for full-frame grayscale control maps. Each entry adds one generation. Names must be unique across
+  masks and layers. Reserve `depth` for the inverse-depth map. Check the result in `layers/raw/`,
+  using the actual filename in a layer's flow, ripple or light effect. The renderer resizes these
+  masks to design space. Check the edges against the registered layer and soften hard seams if needed.
+  Masks are controls and never become visible layers. Regenerate one with `--only water`.
 - Split by **depth**, not by object type: things at the same distance that move together can share a layer
   (split them later in `scene.json` with `split` boxes, e.g. several suitcases on one rack).
 - Exactly **one `plate`** usually: the backmost full-frame surface with every cutout removed. It must not
@@ -30,11 +35,12 @@
   ]
 }
 ```
-- **Depth map (`depth` at top level of `plan.json`)**: enabled by default (`true`), generated in parallel with the layers at no extra wall-clock cost. Combine layers + depth for true 3D perspective on receding buildings, streets, floors, courtyards, and landscapes without single-image disocclusion tearing.
+- **Depth map (`depth` at top level of `plan.json`)**: enabled by default (`true`), generated alongside layers. Combine depth and completed plates for perspective on receding streets and floors. Check for tearing where depth changes suddenly.
   - Omit or `true`: auto-builds a near-to-far prompt from `layers` (front → back).
   - `list[str]` (recommended for scenes with bright snow, clouds, water, or deep architecture): explicit near-to-far ordering from closest (`1`) to sky/horizon (`N`), so bright white snow/clouds never invert in front of darker foreground objects.
   - `{"order": [...], "ignore": "bright white snow and marble"}` or raw `string`: full control.
-  - `false`: disable depth map generation (rigid flat layers only).
+  - `false`: disable depth generation. Use `align.py --no-depth` if the project still has an older raw depth file.
+
 | field | used by | meaning |
 |---|---|---|
 | `name` | all | file stem (letters, digits, `_`, `-`); also the key in scene.json |

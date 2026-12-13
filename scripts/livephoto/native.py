@@ -19,10 +19,10 @@ def build_writer(output: Path = RUNTIME_DIR / WRITER_NAME) -> Path:
     tmp = output.with_suffix(".building")
     run(["/usr/bin/xcrun", "clang", "-fobjc-arc", "-O2", "-mmacosx-version-min=12.0",
          "-Wno-deprecated-declarations", "-framework", "AVFoundation", "-framework", "CoreMedia",
-         "-framework", "Foundation", str(SOURCE), "-o", str(tmp)], "原生工具编译")
+         "-framework", "Foundation", str(SOURCE), "-o", str(tmp)], "Native helper compilation")
     tmp.replace(output)
     return output
 
 
 def write_live_metadata(writer: str, src: Path, dst: Path, asset_id: str) -> str:
-    return run([writer, str(src), str(dst), asset_id], "实况照片元数据写入")
+    return run([writer, str(src), str(dst), asset_id], "Live Photo metadata write")

@@ -44,20 +44,20 @@ def require_tools() -> dict[str, str]:
     """Return paths of ffmpeg / ffprobe / native writer, or raise with what is missing."""
     ffmpeg, ffprobe, writer = find_executable("ffmpeg"), find_executable("ffprobe"), find_writer()
     if not ffmpeg or not ffprobe:
-        raise LivePhotoError("找不到 FFmpeg 或 ffprobe（brew install ffmpeg）")
+        raise LivePhotoError("Missing FFmpeg or ffprobe (brew install ffmpeg)")
     if not writer:
-        raise LivePhotoError("找不到实况照片元数据工具，请先运行 skill 根目录的 setup.sh")
+        raise LivePhotoError("Missing Live Photo writer. Run ./setup.sh --live-photo in the skill directory.")
     try:
         import makelive  # noqa: F401
     except Exception as e:
-        raise LivePhotoError(f"无法加载 makelive（请用 <skill>/.runtime/venv/bin/python 运行）：{e}") from e
+        raise LivePhotoError(f"Cannot load makelive. Run ./setup.sh --live-photo and use its Python interpreter. {e}") from e
     return {"ffmpeg": ffmpeg, "ffprobe": ffprobe, "writer": writer}
 
 
 def dependency_status() -> tuple[bool, str]:
     try:
         require_tools()
-        return True, "实况元数据 · FFmpeg 已就绪"
+        return True, "Live Photo writer and FFmpeg ready"
     except LivePhotoError as e:
         return False, str(e)
 
@@ -72,12 +72,12 @@ def run(command: list[str], description: str) -> str:
         p = subprocess.run(command, check=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True, timeout=TIMEOUT, env=_env())
     except subprocess.TimeoutExpired as e:
-        raise LivePhotoError(f"{description}超时") from e
+        raise LivePhotoError(f"{description} timed out") from e
     except OSError as e:
-        raise LivePhotoError(f"无法启动{description}：{e}") from e
+        raise LivePhotoError(f"Cannot start {description}: {e}") from e
     out = p.stdout.strip()
     if p.returncode != 0:
-        raise LivePhotoError(f"{description}失败：\n{out[-1800:] if out else f'退出码 {p.returncode}'}")
+        raise LivePhotoError(f"{description} failed:\n{out[-1800:] if out else f'Exit code {p.returncode}'}")
     return out
 
 
@@ -87,10 +87,10 @@ def run_bytes(command: list[str], description: str) -> bytes:
         p = subprocess.run(command, check=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, timeout=TIMEOUT, env=_env())
     except subprocess.TimeoutExpired as e:
-        raise LivePhotoError(f"{description}超时") from e
+        raise LivePhotoError(f"{description} timed out") from e
     except OSError as e:
-        raise LivePhotoError(f"无法启动{description}：{e}") from e
+        raise LivePhotoError(f"Cannot start {description}: {e}") from e
     if p.returncode != 0:
         err = p.stderr.decode("utf-8", errors="replace").strip()
-        raise LivePhotoError(f"{description}失败：\n{err[-1800:] if err else f'退出码 {p.returncode}'}")
+        raise LivePhotoError(f"{description} failed:\n{err[-1800:] if err else f'Exit code {p.returncode}'}")
     return p.stdout

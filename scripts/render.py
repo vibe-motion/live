@@ -1,33 +1,23 @@
 #!/usr/bin/env python3
-"""Step 4 — render a 2.5D Live Photo clip (seamless parallax loop or one-shot) and encode MP4.
+"""Render a layered shot as PNG frames and H.264 MP4. See references/motion-recipes.md.
 
-Set `"loop": true` (default, backward compatible) for seamless parallax loops where all motion uses
-integer harmonics of theta = 2*pi*t/duration so the last frame flows into the first (writes
-`out/loop.mp4` + loop-seam score). Set `"loop": false` for non-looping atmospheric / cinematic /
-narrative Live Photos with eased one-shot camera & layer motion (writes `out/live.mp4`).
-
-Units: positions/amplitudes in DESIGN px (= source.png pixels), angles in degrees, phases in
-radians. Schema: references/motion-recipes.md.
-
-Outputs (in PROJECT_DIR):
-  frames/f000.png ...     rendered frames
-  out/loop.mp4            H.264 yuv420p, CRF 16 (when loop=true)
-  out/live.mp4            H.264 yuv420p, CRF 16 (when loop=false)
-  out/contact.jpg         4 frames side by side
-  prints a loop-seam score when loop=true (last->first diff vs typical frame diff; ~1.0 = seamless)
-
-usage: render.py PROJECT_DIR [--frames 0,15,30,45] [--no-video] [--scene scene.json]
+Time is normalized to [0, 1] for shots and [0, 1) for loops. Coordinates are source pixels.
+Use --frames 0,15,30,59 to preview a two-second shot at 30 fps without encoding.
 """
 import argparse
 import json
 import math
-import shutil
 import subprocess
 from pathlib import Path
 
 import cv2
 import numpy as np
 from PIL import Image
+
+if __package__:
+    from .motion import Materials, bloom, diffuse, track
+else:
+    from motion import Materials, bloom, diffuse, track
 
 TAU = 2 * math.pi
 
@@ -138,8 +128,10 @@ class Renderer:
         self.S = self.w / self.W0                     # design px -> canvas px
         self.fps = int(scene.get("fps", 30))
         self.dur = float(scene.get("duration", 2.0))
+        if self.fps <= 0 or self.dur <= 0 or min(self.size) <= 0:
+            raise ValueError("Positive fps, duration and canvas dimensions required")
         self.n = max(1, round(self.fps * self.dur))
-        self.loop = bool(scene.get("loop", True))
+        self.loop = bool(scene.get("loop", False))
         raw_cam = scene.get("camera", {})
         cam_mode = raw_cam.get("mode", "orbit" if self.loop else "oneshot")
         if cam_mode == "loop":
@@ -155,9 +147,14 @@ class Renderer:
                    "push": 0.0, "push_from": 0.0, "pivot": 0.0, "rumble": 0.0, "rumble_freq": [6, 14]}
         cam.update(raw_cam)
         self.cam = cam
+        self.path = cam.get("path")
+        if self.path and cam_mode != "oneshot":
+            raise ValueError("camera.path requires a one-shot camera")
         self.depth_scale = float(scene.get("depth_scale", 1.4))
         self.yy, self.xx = np.mgrid[0:self.h, 0:self.w].astype(np.float32)
 
+        self.materials = Materials(proj, self.xx, self.yy, self.S)
+        self.focus = scene.get("focus")
         info = {e["name"]: e for e in lj["layers"]}
         self.static = {}                              # name -> canvas image (for fx masks)
         self.layer_depth = {}
@@ -179,6 +176,7 @@ class Renderer:
             self.layer_depth[L["name"]] = depth
             rumble = float(L.get("rumble", 1.0 if depth >= 0 else 0.3))
             effects = L.get("effects", [])
+            first_piece = len(self.pieces)
 
             # Optional per-pixel continuous depth map: k(x,y) = depth + strength * (k_raw(x,y) - k_med)
             k_map = None
@@ -217,6 +215,8 @@ class Renderer:
                 self.pieces.append(Piece(canvas, depth, effects, rumble, ((bb[0] + bb[2]) / 2, bb[3]),
                                          ((bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2), L.get("shadow"), 0.0,
                                          k_map=k_map))
+            for piece in self.pieces[first_piece:]:
+                piece.name = L["name"]
         self.zoom = self._auto_zoom() if scene.get("zoom", "auto") == "auto" else float(scene["zoom"])
         self._fx_setup()
 
@@ -244,7 +244,15 @@ class Renderer:
     def _auto_zoom(self):
         c = self.cam
         piv = float(c.get("pivot", 0.0))
-        if self.cam_mode == "orbit":
+        if self.path:
+            times = {0.0, 1.0}
+            for value in self.path.values():
+                if isinstance(value, list):
+                    times.update(k[0] for k in value)
+            moves = [self.cam_at(t, TAU * t) for t in times]
+            max_cx, max_cy, max_dg = (max(abs(m[i]) for m in moves) for i in range(3))
+            push_margin = max(0, 1 - min(m[4] for m in moves))
+        elif self.cam_mode == "orbit":
             max_cx, max_cy = abs(float(c["x"])), abs(float(c["y"]))
             max_dg = abs(float(c["dolly"]))
             push_margin = 0.0
@@ -281,6 +289,9 @@ class Renderer:
         c = self.cam
         f1, f2 = c["rumble_freq"]
         rum = c["rumble"] * (math.sin(f1 * th) + 0.4 * math.sin(f2 * th + 1.3))
+        if self.path:
+            x, y, dolly, push = (track(self.path.get(k, 0), t) for k in ("x", "y", "dolly", "push"))
+            return x, y, dolly, rum, max(0.25, 1 + push)
         if self.cam_mode == "orbit":
             return (c["x"] * math.sin(c["fx"] * th),
                     c["y"] * math.sin(c["fy"] * th + c["phase_y"]),
@@ -307,7 +318,12 @@ class Renderer:
             typ = e.get("type")
             f = self._freq(e.get("freq", 1))
             ph = float(e.get("phase", 0)) + p.phase
-            if typ == "float":
+            if typ == "keyframe":
+                pv = self._pivot(e, p, "center")
+                M = (T(track(e.get("x", 0), t) * S, track(e.get("y", 0), t) * S)
+                     @ about(*pv, track(e.get("scale", 1), t), track(e.get("deg", 0), t)) @ M)
+                bright *= track(e.get("brightness", 1), t)
+            elif typ == "float":
                 M = T(e.get("x", 0) * S * math.sin(f * th + ph), e.get("y", 0) * S * math.sin(f * th + ph + 0.5 * math.pi)) @ M
             elif typ == "drift":
                 t0, t1 = float(e.get("start", 0.0)), float(e.get("end", 1.0))
@@ -342,8 +358,10 @@ class Renderer:
             elif typ == "flicker":
                 f2 = self._freq(e.get("freq2", 2 * f + 2))
                 bright *= 1 + e.get("amp", 0.04) * math.sin(f * th + ph) + e.get("amp", 0.04) * 0.6 * math.sin(f2 * th + ph + 2.0)
-            elif typ in ("breathe", "sway"):
+            elif typ in ("breathe", "sway", "flow", "ripple"):
                 warps.append(e)
+            elif typ not in ("light", "particles", "vapor"):
+                raise ValueError(f"Unknown effect on {p.name}: {typ!r}")
         return M, bright, warps
 
     def piece_transform(self, p, t, th, cx, cy, dg, rum, extra_depth=0.0, extra_off=(0, 0)):
@@ -384,7 +402,11 @@ class Renderer:
         for e in warps:
             f = self._freq(e.get("freq", 1))
             ph = float(e.get("phase", 0)) + p.phase
-            if e["type"] == "breathe":
+            if e["type"] in ("flow", "ripple"):
+                dx, dy = self.materials.displace(e, th / TAU, f * th + ph)
+                mx -= dx
+                my -= dy
+            elif e["type"] == "breathe":
                 py = e.get("pivot_y", p.pivot[1] / S) * S
                 fall = e.get("falloff", 250) * S
                 wgt = np.clip((py - self.yy) / fall, 0, 1)
@@ -411,6 +433,8 @@ class Renderer:
         self.r = np.clip(r, 0, 1)
         self.masks = {}
         for e in self.fx:
+            if e["type"] not in ("glow", "sheen", "vignette", "grain", "bloom", "particles"):
+                raise ValueError(f"Unknown global effect: {e['type']!r}")
             m = e.get("mask")
             if m and m not in self.masks:
                 hole = (1 - self.static[m][..., 3]).astype(np.float32)
@@ -445,6 +469,10 @@ class Renderer:
                     band = np.exp(-(q / wd) ** 2) * e.get("strength", 0.16) + \
                         np.exp(-((q - 1.8 * wd) / (wd / 3)) ** 2) * e.get("strength", 0.16) * 0.6
                     canvas[..., :3] += (band * mask)[..., None]
+            elif typ == "bloom":
+                canvas[..., :3] = bloom(canvas[..., :3], e, t, S)
+            elif typ == "particles":
+                self.materials.particles(canvas, e, t)
             elif typ == "vignette":
                 canvas[..., :3] *= (1 - e.get("amount", 0.18) * self.r ** 2.2)[..., None]
             elif typ == "grain":
@@ -454,13 +482,50 @@ class Renderer:
                 canvas[..., :3] += self._grain[..., None]
         return canvas
 
+    def material_pass(self, p, t):
+        """Project-specific renderers can override this hook. Return premultiplied float RGBA."""
+        img = p.img
+        for e in p.effects:
+            if e["type"] in ("light", "particles", "vapor"):
+                if img is p.img:
+                    img = img.copy()
+                getattr(self.materials, e["type"])(img, e, t)
+        return img
+
+    def defocus(self, layer, depth, t):
+        if not self.focus:
+            return layer
+        distance = abs(track(self.focus["depth"], t) - depth)
+        radius = min(self.focus.get("max", 10), distance * self.focus.get("aperture", 6))
+        return diffuse(layer, self.S * radius)
+
     # ---------------------------------------------------------- frame
     def frame(self, i):
-        t = (i / self.n) if self.loop else (i / max(1, self.n - 1))
+        samples = int(self.scene.get("samples", 1))
+        shutter = float(self.scene.get("shutter", 0.5))
+        if samples < 1 or not 0 <= shutter <= 1:
+            raise ValueError("Use samples >= 1 and shutter in [0, 1]")
+        energy = None
+        for j in range(samples):
+            index = i + ((j + 0.5) / samples - 0.5) * shutter
+            t = (index / self.n) % 1 if self.loop else min(1, max(0, index / max(1, self.n - 1)))
+            rgb = self.sample(t)
+            if samples == 1:
+                break
+            if energy is None:
+                energy = rgb * rgb
+            else:
+                energy += rgb * rgb
+        if samples > 1:
+            rgb = np.sqrt(energy / samples)
+        return (rgb * 255 + 0.5).astype(np.uint8)
+
+    def sample(self, t):
         th = TAU * t
         cx, cy, dg, rum, push_scale = self.cam_at(t, th)
         canvas = np.zeros((self.h, self.w, 4), np.float32)
         for p in self.pieces:
+            base = self.material_pass(p, t)
             if p.shadow:
                 sh, cfg = p.shadow
                 off = cfg.get("offset", [-3, 3])
@@ -472,28 +537,30 @@ class Renderer:
                 else:
                     M, _, _ = self.piece_transform(p, t, th, cx, cy, dg, rum, cfg.get("depth", -0.12), off)
                     sh_layer = warp(sh, M, self.size)
-                canvas = over(canvas, sh_layer)
+                canvas = over(canvas, self.defocus(sh_layer, p.depth, t))
             if p.k_map is not None:
                 M_eff, bright, warps = self.piece_effects(p, t, th)
-                img = self.apply_warps(p.img, warps, th, p) if warps else p.img
+                img = self.apply_warps(base, warps, th, p) if warps else base
                 if not np.allclose(M_eff, np.eye(3)):
                     img = warp(img, M_eff, self.size)
                 layer = self.warp_continuous(img, p.k_map, cx, cy, dg, rum, p.rumble)
             else:
                 M, bright, warps = self.piece_transform(p, t, th, cx, cy, dg, rum)
-                img = self.apply_warps(p.img, warps, th, p) if warps else p.img
+                img = self.apply_warps(base, warps, th, p) if warps else base
                 layer = warp(img, M, self.size)
             if bright != 1.0:
                 layer[..., :3] *= bright
-            canvas = over(canvas, layer)
+            canvas = over(canvas, self.defocus(layer, p.depth, t))
         canvas = self.apply_fx(canvas, th, t, cx, cy, dg, rum)
         rgb = np.clip(canvas[..., :3], 0, 1)
-        Z = about(self.w / 2, self.h / 2, self.zoom * push_scale)
+        # Overscan stays centered. Anchor only the creative push, keeping the subject framed.
+        ax, ay = self.cam.get("anchor", [self.W0 / 2, self.H0 / 2])
+        Z = about(self.w / 2, self.h / 2, self.zoom) @ about(ax * self.S, ay * self.S, push_scale)
         rgb = cv2.warpAffine(rgb, np.float32(Z[:2]), self.size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
-        return (rgb * 255 + 0.5).astype(np.uint8)
+        return rgb
 
 
-def main():
+def main(renderer_class=Renderer):
     ap = argparse.ArgumentParser()
     ap.add_argument("project")
     ap.add_argument("--scene", default="scene.json")
@@ -503,10 +570,8 @@ def main():
 
     proj = Path(a.project).resolve()
     scene = json.loads((proj / a.scene).read_text())
-    R = Renderer(proj, scene)
+    R = renderer_class(proj, scene)
     fdir = proj / "frames"
-    if not a.frames and fdir.exists():
-        shutil.rmtree(fdir)
     fdir.mkdir(exist_ok=True)
     if a.frames:
         idx = [((int(x) % R.n) if R.loop else max(0, min(R.n - 1, int(x)))) for x in a.frames.split(",")]
@@ -544,13 +609,11 @@ def main():
         ratio = seam / max(typ, 1e-6)
         print(f"loop seam: last->first {seam:.2f} vs neighbours {typ:.2f}  (ratio {ratio:.2f}; 0.7-1.3 = seamless)"
               + ("" if 0.6 < ratio < 1.4 else "  !! check for non-integer freq / one-shot motion"))
-    elif not R.loop:
-        print(f"one-shot render (loop=false): midpoint cover frame ~f{R.n // 2:03d}.png")
 
     if not a.no_video:
         mp4 = out / ("loop.mp4" if R.loop else "live.mp4")
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(R.fps), "-i", str(fdir / "f%03d.png"),
-                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "16", "-preset", "slow",
+                        "-frames:v", str(R.n), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "16", "-preset", "slow",
                         "-movflags", "+faststart", str(mp4)], check=True)
         print(f"video: {mp4}")
 

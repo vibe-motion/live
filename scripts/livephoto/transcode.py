@@ -22,10 +22,10 @@ SCALE_FILTER = (
 def probe_duration_ms(ffprobe: str, path: Path) -> int | None:
     data = json.loads(run([ffprobe, "-v", "error", "-select_streams", "V:0",
                            "-show_entries", "stream=index,duration:format=duration", "-of", "json",
-                           str(path)], "视频时长检测"))
+                           str(path)], "Duration check"))
     streams = data.get("streams", [])
     if not streams:
-        raise LivePhotoError("输入文件没有视频轨道")
+        raise LivePhotoError("Input has no video track")
     for v in (streams[0].get("duration"), data.get("format", {}).get("duration")):
         if v in (None, "N/A"):
             continue
@@ -37,7 +37,7 @@ def probe_duration_ms(ffprobe: str, path: Path) -> int | None:
 
 def has_audio(ffprobe: str, path: Path) -> bool:
     return bool(run([ffprobe, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=index",
-                     "-of", "csv=p=0", str(path)], "音轨检测"))
+                     "-of", "csv=p=0", str(path)], "Audio track check"))
 
 
 def trim_to_mov(ffmpeg: str, ffprobe: str, src: Path, dst: Path, start_ms: int, end_ms: int) -> None:
@@ -63,14 +63,14 @@ def trim_to_mov(ffmpeg: str, ffprobe: str, src: Path, dst: Path, start_ms: int, 
     if audio:
         cmd += ["-c:a", "aac", "-b:a", "192k"]
     cmd += ["-movflags", "+faststart", str(dst)]
-    run(cmd, "视频裁剪")
+    run(cmd, "Video trim")
 
 
 def frame_count(ffprobe: str, path: Path) -> int:
     n = run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=nb_frames",
-             "-of", "csv=p=0", str(path)], "裁剪片段帧数检测")
+             "-of", "csv=p=0", str(path)], "Trimmed frame count check")
     if not n.isdecimal() or int(n) < 1:
-        raise LivePhotoError("裁剪片段没有可用的视频帧")
+        raise LivePhotoError("Trimmed clip has no usable frames")
     return int(n)
 
 
@@ -78,4 +78,4 @@ def extract_cover(ffmpeg: str, movie: Path, dst: Path, frame_index: int) -> None
     """Save one frame as a full-range JPEG (the Live Photo's still image)."""
     run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(movie), "-map", "0:V:0",
          "-frames:v", "1", "-vf", f"select=eq(n\\,{frame_index}),scale=out_range=full,format=yuvj420p",
-         "-q:v", "2", str(dst)], "封面生成")
+         "-q:v", "2", str(dst)], "Still extraction")

@@ -1,33 +1,37 @@
 #!/bin/sh
-# One-time setup for the live skill (macOS).
-#  - compiles the AVFoundation Live Photo helper  -> .runtime/live_photo_video_writer
-#  - creates .runtime/venv with numpy, pillow, opencv, makelive
-#  - checks ffmpeg / agy
+# Install the shot renderer. Apple packaging is a separate, explicit option.
 set -eu
+case "$*" in
+    "") photo=0 ;;
+    --live-photo) photo=1 ;;
+    *) echo "Usage: ./setup.sh [--live-photo]" >&2; exit 2 ;;
+esac
 skill="$(cd "$(dirname "$0")" && pwd -P)"
 rt="$skill/.runtime"
 mkdir -p "$rt"
-
-[ "$(uname)" = "Darwin" ] || { echo "macOS is required (AVFoundation)"; exit 1; }
-xcrun --find clang >/dev/null 2>&1 || { echo "Xcode command line tools missing: xcode-select --install"; exit 1; }
-
-/usr/bin/xcrun clang -fobjc-arc -O2 -mmacosx-version-min=12.0 -Wno-deprecated-declarations \
-    -framework AVFoundation -framework CoreMedia -framework Foundation \
-    "$skill/scripts/livephoto/native/live_photo_video_writer.m" -o "$rt/live_photo_video_writer.building"
-mv -f "$rt/live_photo_video_writer.building" "$rt/live_photo_video_writer"
-
-PKGS="numpy pillow opencv-python-headless"
-MAKELIVE='makelive @ git+https://github.com/RhetTbull/makelive.git@40abfa4a5bc458609ddb9087d3a2743a826103a4'
+py="$rt/venv/bin/python"
 if command -v uv >/dev/null 2>&1; then
-    [ -x "$rt/venv/bin/python" ] || uv venv "$rt/venv"
-    uv pip install --python "$rt/venv/bin/python" $PKGS "$MAKELIVE" || \
-        uv pip install --python "$rt/venv/bin/python" $PKGS 'makelive==0.7.0'
+    [ -x "$py" ] || uv venv --python '>=3.10' "$rt/venv"
+    install_packages() { uv pip install --python "$py" "$@"; }
 else
-    [ -x "$rt/venv/bin/python" ] || python3 -m venv "$rt/venv"
-    "$rt/venv/bin/pip" install -q $PKGS "$MAKELIVE" || "$rt/venv/bin/pip" install -q $PKGS 'makelive==0.7.0'
+    [ -x "$py" ] || python3 -m venv "$rt/venv"
+    install_packages() { "$py" -m pip install "$@"; }
 fi
-
-ok=1
-command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1 || { echo "!! ffmpeg/ffprobe missing: brew install ffmpeg"; ok=0; }
-command -v agy >/dev/null 2>&1 || [ -n "${AGY_BIN:-}" ] || { echo "!! agy (Antigravity CLI) missing — Nano Banana 3 is required, see references/nano-banana-3.md"; ok=0; }
-[ $ok = 1 ] && echo "ready. python: $rt/venv/bin/python"
+"$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else "Python 3.10+ required")'
+install_packages numpy pillow opencv-python-headless
+if ! command -v ffmpeg >/dev/null || ! ffmpeg -hide_banner -encoders 2>/dev/null | grep -q ' libx264 '; then
+    echo "Install FFmpeg with libx264 for MP4 encoding." >&2
+    exit 1
+fi
+if ! command -v "${AGY_BIN:-agy}" >/dev/null; then
+    echo "Layer generation requires agy with Nano Banana 3 access. Existing projects can still render." >&2
+fi
+if [ "$photo" = 1 ]; then
+    [ "$(uname)" = Darwin ] || { echo "Live Photo export requires macOS." >&2; exit 1; }
+    xcrun --find clang >/dev/null 2>&1 || { echo "Run xcode-select --install first." >&2; exit 1; }
+    command -v ffprobe >/dev/null || { echo "Install ffprobe for Live Photo export." >&2; exit 1; }
+    install_packages 'makelive @ git+https://github.com/RhetTbull/makelive.git@40abfa4a5bc458609ddb9087d3a2743a826103a4' ||
+        install_packages 'makelive==0.7.0'
+    (cd "$skill/scripts" && "$py" -c 'from livephoto.native import build_writer; build_writer()')
+fi
+echo "Ready. Python: $py"

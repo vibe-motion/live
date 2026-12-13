@@ -8,7 +8,7 @@ Python:
     from livephoto import make_live_photo
     result = make_live_photo("clip.mp4", "clip.pvt", start=0, end=2)
 
-Needs macOS, ffmpeg/ffprobe (libx264), Xcode CLT; run <skill>/setup.sh once.
+Needs macOS, ffmpeg/ffprobe (libx264), Xcode CLT; run <skill>/setup.sh --live-photo once.
 """
 from __future__ import annotations
 
@@ -33,10 +33,10 @@ def make_live_photo(video: str | os.PathLike, output: str | os.PathLike | None =
     if end is None:
         ffprobe = find_executable("ffprobe")
         if not ffprobe:
-            raise LivePhotoError("找不到 ffprobe")
+            raise LivePhotoError("ffprobe was not found")
         dur = probe_duration_ms(ffprobe, src)
         if dur is None:
-            raise LivePhotoError("无法确定视频时长，请指定 end")
+            raise LivePhotoError("Unknown video duration. Specify end.")
         end_ms = min(dur, start_ms + 3000)
     else:
         end_ms = int(round(end * 1000))

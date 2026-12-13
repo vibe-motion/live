@@ -30,7 +30,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from nb3 import NB3Error, agy_available, generate  # noqa: E402
 
-LEAD = "Layer extraction for a 2.5D parallax animation."
+LEAD = "Layer extraction for a short animated shot."
 
 
 def build_prompt(layer: dict, style: str) -> tuple[str, bool]:
@@ -118,7 +118,7 @@ def build_depth_prompt(plan: dict) -> str | None:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("project")
-    ap.add_argument("--only", help="comma-separated layer names to (re)generate (use 'depth' for the depth map)")
+    ap.add_argument("--only", help="comma-separated layer or mask names to (re)generate (use 'depth' for the depth map)")
     ap.add_argument("--no-depth", action="store_true", help="skip generating the NB3 depth map")
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--retries", type=int, default=3)
@@ -135,6 +135,12 @@ def main():
     source = proj / meta["source"]
 
     jobs = []
+    names = [layer["name"] for layer in plan["layers"]] + list(plan.get("masks", {}))
+    if len(set(names)) != len(names) or "depth" in names or any(
+            not n or not all(c.isalnum() or c in "_-" for c in n) for n in names):
+        sys.exit("Use unique layer and mask names with letters, digits, _ or -. Reserve depth.")
+    if only and only.difference(names + ["depth"]):
+        sys.exit(f"Unknown layer or mask in --only: {a.only}")
     for L in plan["layers"]:
         if only and L["name"] not in only:
             continue
@@ -143,6 +149,17 @@ def main():
         refs = [source] + [proj / r for r in L.get("refs", [])]
         jobs.append((L["name"], prompt, ratio, refs, transparent))
         print(f"--- {L['name']}  ratio={ratio} transparent={transparent}\n{prompt}\n", file=sys.stderr)
+
+    for name, subject in plan.get("masks", {}).items():
+        if only and name not in only:
+            continue
+        prompt = (
+            "Create a full-frame grayscale compositing mask. Lock framing, perspective and every edge "
+            f"to the input image. Paint only {subject} pure white. Everything else is solid black. "
+            "Use gray only for partial coverage along soft edges. Opaque image, no text or shading."
+        )
+        jobs.append((name, prompt, meta["ratio"], [source], False))
+        print(f"--- {name} (mask)\n{prompt}\n", file=sys.stderr)
 
     depth_prompt = None if a.no_depth else build_depth_prompt(plan)
     if depth_prompt and (only is None or "depth" in only):

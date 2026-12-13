@@ -41,13 +41,13 @@ def _validate(req: LivePhotoRequest) -> tuple[Path, Path]:
     out = req.output_path.expanduser().absolute()
     length = req.end_ms - req.start_ms
     if not src.is_file():
-        raise LivePhotoError(f"找不到输入视频：{src}")
+        raise LivePhotoError(f"Input video not found: {src}")
     if req.start_ms < 0 or not (MIN_MS <= length <= MAX_MS):
-        raise LivePhotoError("片段时长必须在 0.1–3 秒之间")
+        raise LivePhotoError("Clip duration must be between 0.1 and 3 seconds")
     if out.suffix != ".pvt":
-        raise LivePhotoError("输出文件名必须以 .pvt 结尾")
+        raise LivePhotoError("Output name must end in .pvt")
     if os.path.lexists(out):
-        raise LivePhotoError("目标位置已经存在同名文件")
+        raise LivePhotoError("The output path already exists")
     return src, out
 
 
@@ -57,36 +57,36 @@ def generate_live_photo(req: LivePhotoRequest, progress: Progress | None = None)
     t = require_tools()
     ffmpeg, ffprobe, writer = t["ffmpeg"], t["ffprobe"], t["writer"]
 
-    notify("正在准备…", 5)
+    notify("Preparing", 5)
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="LivePhotoMaker-") as tmp:
         work = Path(tmp)
         name = out.stem  # package, JPEG and MOV must share this basename
         trimmed, movie, cover = work / f".{name}.trimmed.mov", work / f"{name}.mov", work / f"{name}.jpg"
 
-        notify("正在裁剪视频…", 18)
+        notify("Trimming video", 18)
         transcode.trim_to_mov(ffmpeg, ffprobe, src, trimmed, req.start_ms, req.end_ms)
 
-        notify("正在生成中间帧封面…", 42)
+        notify("Extracting the midpoint still", 42)
         transcode.extract_cover(ffmpeg, trimmed, cover, transcode.frame_count(ffprobe, trimmed) // 2)
 
-        notify("正在写入实况照片关键帧…", 54)
+        notify("Writing the still frame marker", 54)
         asset_id = str(uuid.uuid4()).upper()
         native.write_live_metadata(writer, trimmed, movie, asset_id)
 
-        notify("正在打包 .pvt…", 64)
+        notify("Building the .pvt package", 64)
         pkg = package.pack_pvt(cover, movie, asset_id)
         inner_cover, inner_movie = pkg / cover.name, pkg / movie.name
 
-        notify("正在验证实况照片…", 78)
+        notify("Verifying the Live Photo", 78)
         verify.verify_pair(inner_cover, inner_movie, asset_id)
         duration, video, still = verify.verify_video_spec(verify.probe_movie(ffprobe, inner_movie))
         still_time = verify.verify_still_marker(ffmpeg, inner_movie, still, duration)
 
-        notify("正在保存 .pvt…", 90)
+        notify("Saving the .pvt package", 90)
         package.publish(pkg, out)
 
     size = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
-    notify("生成完成", 100)
+    notify("Done", 100)
     return LivePhotoResult(out, asset_id, duration, still_time, size,
                            int(video.get("width", 0)), int(video.get("height", 0)))

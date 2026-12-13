@@ -3,8 +3,7 @@
 ## Requirements
 - **Antigravity CLI** (`agy`) installed and on PATH, or set `AGY_BIN=/path/to/agy`.
 - Signed in **once interactively** (run `agy` and finish Google sign-in). Print mode cannot sign in.
-- The Google account must have Nano Banana 3 in Antigravity (rolled out to personal accounts from 2026-12-08;
-  enterprise accounts may still route to Nano Banana 2 and need the global endpoint).
+- The Google account must have Nano Banana 3 access in Antigravity. Check the account before generation.
 - Verified with `agy 1.5.27`. Re-verify after CLI updates.
 
 Quick check: `$PY scripts/nb3.py --prompt "A small red apple on a wooden table, soft window light." --name test --ratio 1:1 --out /tmp/nb3test`
@@ -35,7 +34,7 @@ Python API: `from nb3 import generate, generate_once, nearest_ratio, has_real_tr
 
 ## Prompting rules (what worked for layer extraction)
 - Write a brief, not tags: **intent → subject & materials → setting → lighting → style**. Start with the purpose
-  ("Layer extraction for a 2.5D parallax animation.").
+  ("Layer extraction for a short animated shot.").
 - Name the medium precisely and reuse the same `style` string for every layer so line weight/paper/colors match.
 - Lock geometry: "Keep exactly the same pose, size, position in the frame". With the source as reference and the
   same aspect ratio, outputs usually land within ~1 px of the original.
@@ -55,6 +54,17 @@ Python API: `from nb3 import generate, generate_once, nearest_ratio, has_real_tr
   inversions (bright clouds or snow reading closer than darker rocks). Combine depth maps with semantic layers rather than
   single-image depth warping, and anchor a character's scalar `depth` to the ground beneath their feet if NB3 adds
   portrait pop-out bias.
+
+## Beyond extraction
+
+- For a material matte, specify one region in white and all protected regions in black. Grayscale
+  represents coverage. A depth map instead represents distance. Keep them separate.
+- For a light pass, request the identical scene with just one practical light turned on. Register
+  it to the original, isolate the positive difference in linear light, and animate the light contribution.
+- For moving parts, request a clean base and matching alternate poses on transparent backgrounds.
+  Pin recognizable landmarks and inspect every silhouette. Use articulated geometry for a turn.
+- Generate a reflection, caustic texture or displaced surface separately when it must move at a
+  different speed. Drive its coordinates in code so the texture remains coherent over time.
 
 ## Troubleshooting
 | Symptom | Fix |
