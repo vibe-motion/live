@@ -1,4 +1,4 @@
-# image-live-loop
+# live
 
 把一张图片用 **Nano Banana 3** 拆解为图层并生成逐像素深度图，设计 **2–3 秒的 2.5D 分层动画**（视差运镜为主时做无缝循环；氛围/叙事/人像向优先自然单程运镜、光影与细节动效），再转成 **iPhone 实况照片（Live Photo）**。
 
@@ -18,8 +18,8 @@ image ──prepare──▶ plan.json ──Nano Banana 3──▶ layers + dep
 ## 安装 / Install
 
 ```bash
-git clone https://github.com/vibe-motion/live ~/.claude/skills/image-live-loop
-~/.claude/skills/image-live-loop/setup.sh
+git clone https://github.com/vibe-motion/live ~/.claude/skills/live
+~/.claude/skills/live/setup.sh
 ```
 
 `setup.sh` 会创建 `.runtime/`：一个装好 numpy / pillow / opencv / makelive 的 Python 虚拟环境，以及编译好的 AVFoundation Live Photo 写入工具。
@@ -29,7 +29,7 @@ git clone https://github.com/vibe-motion/live ~/.claude/skills/image-live-loop
 在 Claude Code 里直接说「把这张图拆图层做成 live 图」或「做成 2 秒循环的 2.5D 视差 live 图」就会触发这个 skill。也可以手动运行：
 
 ```bash
-SK=~/.claude/skills/image-live-loop; PY=$SK/.runtime/venv/bin/python
+SK=~/.claude/skills/live; PY=$SK/.runtime/venv/bin/python
 $PY $SK/scripts/prepare.py photo.jpg proj        # 1. 裁到 Nano Banana 3 支持的比例
 #  2. 编写 proj/plan.json（见 references/layer-planning.md）
 $PY $SK/scripts/gen_layers.py proj               # 3. Nano Banana 3 并行拆层 + 生成深度图（自动重试）

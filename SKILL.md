@@ -1,6 +1,6 @@
 ---
-name: image-live-loop
-description: 把一张图片用 Nano Banana 3 拆解为图层与深度图，设计 2–3 秒的 2.5D 分层动画（视差主导时做无缝循环，氛围/叙事向优先自然单程运镜与光影），再转为 iPhone 实况照片（Live Photo .pvt）。Use when the user wants to turn a still image / illustration / photo into an iPhone Live Photo, layered 2.5D motion, atmospheric push-in, or parallax loop — e.g. "图片拆图层做动画", "2.5D 动起来", "做成 live 图/实况照片", "parallax loop from an image". Requires macOS and the Antigravity CLI (agy) with Nano Banana 3 access.
+name: live
+description: Use when the user wants to turn a photo or illustration into an iPhone Live Photo (.pvt) or animate a still image with 2.5D motion. Nano Banana 3 separates the image into layers and generates a depth map. Render a 2–3 second seamless parallax loop or a single cinematic shot with subtle camera movement and lighting changes. Requires macOS and Nano Banana 3 access through the Antigravity CLI (agy).
 ---
 
 # Image → layers → 2.5D motion → iPhone Live Photo

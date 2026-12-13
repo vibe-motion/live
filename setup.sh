@@ -1,5 +1,5 @@
 #!/bin/sh
-# One-time setup for the image-live-loop skill (macOS).
+# One-time setup for the live skill (macOS).
 #  - compiles the AVFoundation Live Photo helper  -> .runtime/live_photo_video_writer
 #  - creates .runtime/venv with numpy, pillow, opencv, makelive
 #  - checks ffmpeg / agy
